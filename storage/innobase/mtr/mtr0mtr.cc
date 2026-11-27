@@ -274,11 +274,12 @@ static void insert_imported(buf_block_t *block)
     checkpoint. log_checkpoint_low() acquires exclusive log_sys.latch before
     commencing. */
     const lsn_t lsn= log_sys.get_lsn();
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    const ulonglong locked=
+      page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_OTHER);
     buf_pool.insert_into_flush_list
       (buf_pool.prepare_insert_into_flush_list(lsn), block, lsn);
     log_sys.latch.wr_unlock();
-    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_OTHER, locked);
   }
 }
 
@@ -351,6 +352,7 @@ ATTRIBUTE_NOINLINE void mtr_t::commit_log_release() noexcept
 {
   if (m_latch_ex)
   {
+    page_cleaner_mtr_log_upgrade_release();
     log_sys.latch.wr_unlock();
     m_latch_ex= false;
   }
@@ -373,7 +375,16 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
   {
     auto it= mtr->m_memo.rbegin();
 
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    if (mysql_mutex_trylock(&buf_pool.flush_list_mutex))
+    {
+      const ulonglong start= my_interval_timer();
+      mysql_mutex_lock(&buf_pool.flush_list_mutex);
+      page_cleaner_mtr_wait(start);
+    }
+    const uint32_t commits= buf_pool.flush_list_commits;
+    buf_pool.flush_list_commits= commits + 1;
+    const ulonglong locked= commits % page_cleaner_mtr_hold_sample
+      ? 0 : my_interval_timer();
 
     buf_page_t *const prev=
       buf_pool.prepare_insert_into_flush_list(lsns.first);
@@ -404,6 +415,8 @@ void mtr_t::commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept
     ut_ad(modified);
     buf_pool.flush_list_requests+= modified;
     buf_pool.page_cleaner_wakeup();
+    if (UNIV_UNLIKELY(locked != 0))
+      page_cleaner_mtr_hold(locked);
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
     mtr->commit_log_release();
@@ -604,7 +617,7 @@ void mtr_t::commit_shrink(fil_space_t &space, uint32_t size)
   const page_id_t high{space.id, size};
   size_t modified= 0;
   auto it= m_memo.rbegin();
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  const ulonglong locked= page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_OTHER);
 
   buf_page_t *const prev= buf_pool.prepare_insert_into_flush_list(start_lsn);
 
@@ -657,7 +670,7 @@ void mtr_t::commit_shrink(fil_space_t &space, uint32_t size)
   ut_ad(modified);
   buf_pool.flush_list_requests+= modified;
   buf_pool.page_cleaner_wakeup();
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_OTHER, locked);
 
   log_sys.latch.wr_unlock();
   m_latch_ex= false;
@@ -698,7 +711,7 @@ bool mtr_t::commit_file(fil_space_t &space, const char *name)
   }
 
   /* Block log_checkpoint(). */
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  const ulonglong locked= page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_OTHER);
 
   /* Durably write the log for the file system operation. */
   log_write_and_flush();
@@ -722,7 +735,7 @@ bool mtr_t::commit_file(fil_space_t &space, const char *name)
     ut_free(old_name);
   }
 
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_OTHER, locked);
   release_resources();
 
   return success;
@@ -888,13 +901,18 @@ ATTRIBUTE_COLD static void log_overwrite_warning(lsn_t lsn)
 
 ATTRIBUTE_COLD void log_t::append_prepare_wait(bool late, bool ex) noexcept
 {
+  const ulonglong start= my_interval_timer();
+  ulonglong ex_wait= 0;
   if (UNIV_LIKELY(!ex))
   {
     latch.rd_unlock();
     if (!late)
     {
       /* Wait for all threads to back off. */
+      const ulonglong unlatched= my_interval_timer();
       latch.wr_lock();
+      ex_wait= my_interval_timer() - unlatched;
+      page_cleaner_log_full_latched();
       goto got_ex;
     }
 
@@ -937,6 +955,8 @@ ATTRIBUTE_COLD void log_t::append_prepare_wait(bool late, bool ex) noexcept
       persist(lsn);
     }
 #endif
+    if (!ex)
+      page_cleaner_log_full_release();
     latch.wr_unlock();
     /* write_buf() or persist() will clear the WRITE_BACKOFF flag,
     which our caller will recheck. */
@@ -947,12 +967,16 @@ ATTRIBUTE_COLD void log_t::append_prepare_wait(bool late, bool ex) noexcept
     if (ex)
     {
       latch.wr_lock();
+      page_cleaner_log_full_wait(PAGE_CLEANER_LOG_FULL_EX, start, 0);
       return;
     }
   }
 
 done:
   latch.rd_lock();
+  page_cleaner_log_full_wait(late
+                             ? PAGE_CLEANER_LOG_FULL_LATE
+                             : PAGE_CLEANER_LOG_FULL_FIRST, start, ex_wait);
 }
 
 /** Reserve space in the log buffer for appending data.
@@ -1105,8 +1129,12 @@ std::pair<lsn_t,lsn_t> mtr_t::do_write() noexcept
 #endif
   const size_t len{log_sys.is_encrypted() ? 8 + encrypt() : crc32c()};
 
-  if (!m_latch_ex)
+  if (!m_latch_ex && !log_sys.latch.rd_lock_try())
+  {
+    const ulonglong start= my_interval_timer();
     log_sys.latch.rd_lock();
+    page_cleaner_mtr_log_wait(start);
+  }
 
   if (UNIV_UNLIKELY(m_user_space && !m_user_space->max_lsn &&
                     !srv_is_undo_tablespace((m_user_space->id))))
@@ -1115,7 +1143,9 @@ std::pair<lsn_t,lsn_t> mtr_t::do_write() noexcept
     {
       m_latch_ex= true;
       log_sys.latch.rd_unlock();
+      const ulonglong start= my_interval_timer();
       log_sys.latch.wr_lock();
+      page_cleaner_mtr_log_upgrade(start);
       if (UNIV_UNLIKELY(m_user_space->max_lsn != 0))
         goto func_exit;
     }

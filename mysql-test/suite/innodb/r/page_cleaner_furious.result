@@ -1,0 +1,18 @@
+#
+# MDEV-42556 Page cleaner instrumentation
+#
+# Workload for the page cleaner report lines in the error log:
+# two INSERT batches with pauses (adaptive flushing), then three
+# batches without a pause (furious flushing). The pauses let the
+# page cleaner complete its 1-second cycles.
+#
+CREATE TABLE t1 (
+id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+data VARCHAR(1024)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+DROP TABLE t1;

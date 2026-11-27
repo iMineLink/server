@@ -1089,6 +1089,7 @@ lsn_t log_t::write_buf() noexcept
 
     ut_ad(base + (write_lsn_offset & (WRITE_TO_BUF - 1)) == lsn);
     write_to_log++;
+    page_cleaner_log_written();
 
     if (resizing != RETAIN_LATCH)
       latch.wr_unlock();
@@ -1120,6 +1121,7 @@ bool log_t::flush(lsn_t lsn) noexcept
   const bool success{log_write_through || log.flush()};
   if (UNIV_LIKELY(success))
   {
+    page_cleaner_log_flushed();
     flushed_to_disk_lsn.store(lsn, std::memory_order_release);
     log_flush_notify(lsn);
   }
@@ -1315,15 +1317,19 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
 
   thd_wait_begin(nullptr, THD_WAIT_DISKIO);
   tpool::tpool_wait_begin();
+  const ulonglong entered= page_cleaner_margin_enter();
 
   while (check_for_checkpoint())
   {
+    const ulonglong start= my_interval_timer();
     latch.wr_lock();
+    const ulonglong latched= my_interval_timer();
     ut_ad(!recv_no_log_write);
 
     if (!check_for_checkpoint())
     {
     func_exit:
+      page_cleaner_margin_latch(start, latched);
       latch.wr_unlock();
       break;
     }
@@ -1345,14 +1351,21 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
       lsn-= max_age;
     }
 
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    const ulonglong mutex_start= my_interval_timer();
+    const bool contended= mysql_mutex_trylock(&buf_pool.flush_list_mutex);
+    if (contended)
+      mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    const ulonglong locked= my_interval_timer();
 
     /* We must wait to prevent the tail of the log overwriting the head. */
-    buf_flush_wait(lsn, false);
+    const ulonglong released= buf_flush_wait(lsn, false);
+    page_cleaner_margin_round(start, latched, mutex_start, locked, contended,
+                              released);
     latch.wr_unlock();
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
   }
 
+  page_cleaner_margin_exit(entered);
   tpool::tpool_wait_end();
   thd_wait_end(nullptr);
 }

@@ -346,6 +346,9 @@ we put it to free list to be used.
 buf_block_t* buf_LRU_get_free_block(buf_LRU_get get)
 {
   bool waited= false;
+  /* Instrumentation: my_interval_timer() when buf_pool.free was found
+  empty, and before the wait for buf_pool.done_free */
+  ulonglong slow= 0, wait_start= 0;
   MONITOR_INC(MONITOR_LRU_GET_FREE_SEARCH);
   if (UNIV_LIKELY(get != have_mutex))
     mysql_mutex_lock(&buf_pool.mutex);
@@ -360,6 +363,8 @@ retry:
   if (block)
   {
 got_block:
+    if (UNIV_UNLIKELY(slow != 0))
+      page_cleaner_free_block(slow, wait_start);
     const ulint LRU_size= UT_LIST_GET_LEN(buf_pool.LRU);
     const ulint available= UT_LIST_GET_LEN(buf_pool.free);
     const size_t scan_depth{buf_pool.LRU_scan_depth / 2};
@@ -370,13 +375,14 @@ got_block:
 
     if (UNIV_UNLIKELY(available < scan_depth) && LRU_size > BUF_LRU_MIN_LEN)
     {
-      mysql_mutex_lock(&buf_pool.flush_list_mutex);
+      const ulonglong locked=
+        page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_LRU);
       if (!buf_pool.page_cleaner_active())
       {
         buf_pool.page_cleaner_wakeup(true);
         ut_d(signalled = true);
       }
-      mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+      page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_LRU, locked);
     }
 
     if (UNIV_LIKELY(get != have_mutex))
@@ -397,6 +403,8 @@ got_block:
   }
 
   MONITOR_INC(MONITOR_LRU_GET_FREE_LOOPS);
+  if (!slow)
+    slow= my_interval_timer();
   if (waited || buf_pool.try_LRU_scan)
   {
     /* If no block was in the free list, search from the end of the
@@ -418,6 +426,8 @@ got_block:
   }
 
   waited= true;
+  wait_start= my_interval_timer();
+  page_cleaner_free_wait_start();
 
   while (!(block= buf_pool.allocate()))
   {
@@ -426,13 +436,15 @@ got_block:
     timespec abstime;
     set_timespec(abstime, 1);
 
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    const ulonglong locked=
+      page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_LRU);
     if (!buf_pool.page_cleaner_active())
       buf_pool.page_cleaner_wakeup(true);
-    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_LRU, locked);
     if (my_cond_timedwait(&buf_pool.done_free, &buf_pool.mutex.m_mutex,
                           &abstime))
     {
+      page_cleaner_free_timeout();
       buf_pool.LRU_warn();
       buf_LRU_check_size_of_non_data_objects();
     }
@@ -964,6 +976,7 @@ buf_LRU_block_free_non_file_page(
 		UT_LIST_ADD_FIRST(buf_pool.free, &block->page);
 		ut_d(block->page.in_free_list = true);
 		buf_pool.try_LRU_scan= true;
+		page_cleaner_free_broadcast();
 		pthread_cond_broadcast(&buf_pool.done_free);
 	}
 

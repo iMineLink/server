@@ -1,0 +1,24 @@
+#
+# MDEV-39824 Adaptive flushing only kicks in when
+# innodb_max_dirty_pages_pct_lwm is exceeded
+#
+# Workload for the page cleaner report lines in the error log.
+# Phase 1: innodb_max_dirty_pages_pct_lwm=0. The checkpoint age
+# exceeds innodb_adaptive_flushing_lwm, but the page cleaner can
+# stay in its untimed idle wait and write no pages.
+# Phase 2: innodb_max_dirty_pages_pct_lwm=1, which wakes the page
+# cleaner and enables adaptive flushing.
+# The pauses between the batches come from the bug report, where
+# the page cleaner wrote some pages in phase 1 without them.
+# The error log gets a marker and the status counters at the end
+# of each phase.
+#
+CREATE TABLE t1 (
+id INT PRIMARY KEY AUTO_INCREMENT,
+c1 VARCHAR(2000),
+c2 VARCHAR(2000),
+c3 VARCHAR(2000)
+) ENGINE=InnoDB;
+SET GLOBAL innodb_max_dirty_pages_pct_lwm=1;
+SET GLOBAL innodb_max_dirty_pages_pct_lwm=0;
+DROP TABLE t1;

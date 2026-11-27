@@ -42,8 +42,16 @@ Created 11/11/1995 Heikki Tuuri
 #include "srv0mon.h"
 #include "fil0pagecompress.h"
 #include "fsp_binlog.h"
+#include "trx0sys.h"
 #include "lzo/lzo1x.h"
 #include "snappy-c.h"
+#ifdef __linux__
+# include <sys/vfs.h>
+# include <sched.h>
+#endif
+#ifndef _WIN32
+# include <sys/resource.h>
+#endif
 
 /** Number of pages flushed via LRU. Protected by buf_pool.mutex.
 Also included in buf_pool.stat.n_pages_written. */
@@ -129,6 +137,935 @@ static struct
   ulint flush_pass;
 } page_cleaner;
 
+/** Instrumentation: outcomes of buf_pool_t::page_cleaner_wakeup() and
+buf_flush_ahead(furious=false) while the page cleaner is idle */
+enum page_cleaner_wake
+{
+  /** page_cleaner_wakeup(true): a thread needs a free block */
+  PAGE_CLEANER_WAKE_LRU,
+  /** innodb_max_dirty_pages_pct_lwm is nonzero and reached */
+  PAGE_CLEANER_WAKE_DIRTY_LWM,
+  /** innodb_max_dirty_pages_pct_lwm is nonzero and
+  srv_get_activity_count() did not change */
+  PAGE_CLEANER_WAKE_ACTIVITY,
+  /** innodb_max_dirty_pages_pct is reached */
+  PAGE_CLEANER_WAKE_MAX_DIRTY,
+  /** buf_flush_ahead(furious=false) */
+  PAGE_CLEANER_WAKE_AHEAD,
+  /** page_cleaner_wakeup() did not signal */
+  PAGE_CLEANER_WAKE_IGNORED,
+  /** number of outcomes */
+  PAGE_CLEANER_WAKES
+};
+
+/** Page cleaner instrumentation, reported once per
+buf_flush_page_cleaner() iteration. Only buf_flush_page_cleaner() and its
+callees write these fields, unless a comment tells otherwise. */
+static struct
+{
+  /** Counters of one iteration */
+  struct iteration
+  {
+    /** timed waits that a signal ended before the timeout */
+    size_t waits_signalled;
+    /** timed waits that ended at the timeout */
+    size_t waits_timeout;
+    /** untimed waits (idle page cleaner) */
+    size_t waits_idle;
+    /** iterations that did not wait, because of need_LRU_eviction() */
+    size_t waits_skipped;
+    /** time in the waits for buf_pool.do_flush_list, in nanoseconds */
+    ulonglong wait_ns;
+    /** buf_flush_sync_for_checkpoint() calls */
+    size_t furious;
+    /** time in fil_flush_file_spaces() of
+    buf_flush_sync_for_checkpoint(), in nanoseconds */
+    ulonglong furious_fsync_ns;
+    /** urgent LRU passes (need_LRU_eviction() without an async target) */
+    size_t lru_urgent;
+    /** flush_list passes towards buf_flush_async_lsn */
+    size_t async;
+    /** flush_list passes of innodb_io_capacity pages (idle flushing) */
+    size_t idle;
+    /** adaptive flushing passes */
+    size_t adaptive;
+    /** pages that page_cleaner_flush_pages_recommendation() requested */
+    size_t adaptive_requested;
+    /** page_cleaner_flush_pages_recommendation() calls that used
+    total_ratio=1, because innodb_max_dirty_pages_pct_lwm was 0 or not
+    reached, or innodb_max_dirty_pages_pct was 0 */
+    size_t adaptive_ratio_fixed;
+    /** page_cleaner_flush_pages_recommendation() calls that updated
+    avg_page_rate and lsn_avg_rate */
+    size_t adaptive_avg_updates;
+    /** pages that buf_flush_LRU() wrote */
+    size_t lru_flushed;
+    /** pages that buf_flush_LRU() evicted */
+    size_t lru_evicted;
+    /** time in os_aio_wait_until_no_pending_writes(), in nanoseconds */
+    ulonglong aio_wait_ns;
+    /** log_checkpoint() and log_checkpoint_low() calls */
+    size_t checkpoints;
+    /** time in the checkpoint calls, in nanoseconds */
+    ulonglong checkpoint_ns;
+    /** buf_pool.flush_list entries that buf_do_flush_list_batch() visited;
+    the batch counters are written under buf_pool.mutex, also by threads
+    other than the page cleaner */
+    size_t flush_list_scanned;
+    /** entries that the batch removed because the page was clean */
+    size_t flush_list_clean;
+    /** entries that the batch skipped because the page was latched */
+    size_t flush_list_latched;
+    /** pages that the batch wrote */
+    size_t flush_list_written;
+    /** buf_pool.flush_list_mutex acquisitions by the batch */
+    size_t flush_list_locks;
+    /** time to acquire buf_pool.flush_list_mutex in the batch,
+    in nanoseconds */
+    ulonglong flush_list_wait_ns;
+    /** part of flush_list_wait_ns at the entry of the batch */
+    ulonglong flush_list_entry_wait_ns;
+    /** longest acquisition of buf_pool.flush_list_mutex, in nanoseconds */
+    ulonglong flush_list_max_wait_ns;
+    /** time that the batch held buf_pool.flush_list_mutex, in nanoseconds */
+    ulonglong flush_list_hold_ns;
+    /** longest hold of buf_pool.flush_list_mutex, in nanoseconds */
+    ulonglong flush_list_max_hold_ns;
+    /** acquisitions of buf_pool.flush_list_mutex by the batch that
+    found it locked */
+    size_t flush_list_contended;
+    /** contended acquisitions by wait time: less than 2, 20 and 200
+    microseconds, and longer */
+    size_t flush_list_contended_hist[4];
+    /** buf_pool.mutex acquisitions by the page cleaner and the flush
+    batches; written under buf_pool.mutex, also by threads other than
+    the page cleaner */
+    size_t pool_locks;
+    /** acquisitions of buf_pool.mutex that found it locked */
+    size_t pool_contended;
+    /** time to acquire buf_pool.mutex in the contended acquisitions,
+    in nanoseconds */
+    ulonglong pool_wait_ns;
+    /** longest contended acquisition of buf_pool.mutex, in nanoseconds */
+    ulonglong pool_max_wait_ns;
+    /** exclusive log_sys.latch acquisitions in the checkpoint paths */
+    size_t log_latch_locks;
+    /** time to acquire log_sys.latch, in nanoseconds */
+    ulonglong log_latch_wait_ns;
+    /** longest acquisition of log_sys.latch, in nanoseconds */
+    ulonglong log_latch_max_wait_ns;
+    /** time that the checkpoint paths held exclusive log_sys.latch,
+    in nanoseconds */
+    ulonglong log_latch_hold_ns;
+    /** longest hold of exclusive log_sys.latch, in nanoseconds */
+    ulonglong log_latch_max_hold_ns;
+    /** redo log bytes of the FILE_MODIFY and FILE_CHECKPOINT records
+    that the checkpoints wrote */
+    lsn_t checkpoint_redo;
+    /** most buf_flush_wait() threads asleep when
+    buf_flush_sync_for_checkpoint() woke them */
+    size_t flush_sleepers_max;
+    /** transitions to idle because buf_pool.flush_list was empty */
+    size_t idle_empty;
+    /** transitions to idle because af_needed_for_redo() returned false */
+    size_t idle_redo;
+    /** af_needed_for_redo() calls */
+    size_t af_checks;
+    /** af_needed_for_redo() calls that returned true */
+    size_t af_needed;
+    /** buf_pool.get_oldest_modification(0) after the wait, or at the
+    last af_needed_for_redo() call */
+    lsn_t oldest_lsn;
+    /** log_sys.get_lsn_approx() at the time of oldest_lsn */
+    lsn_t oldest_lsn_at;
+    /** page_cleaner_flush_pages_recommendation() calls */
+    size_t recommendation_calls;
+    /** buf_pool.flush_list scans in
+    page_cleaner_flush_pages_recommendation() */
+    size_t recommendation_scans;
+    /** buf_pool.flush_list entries that the scans visited */
+    size_t recommendation_scanned;
+    /** scans that found buf_pool.flush_list_mutex locked */
+    size_t recommendation_contended;
+    /** time to acquire buf_pool.flush_list_mutex for the scans,
+    in nanoseconds */
+    ulonglong recommendation_wait_ns;
+    /** time that the scans held buf_pool.flush_list_mutex, in nanoseconds */
+    ulonglong recommendation_hold_ns;
+    /** longest hold of buf_pool.flush_list_mutex by a scan, in
+    nanoseconds */
+    ulonglong recommendation_max_hold_ns;
+    /** scans after mtr_t::commit_log() acquired buf_pool.flush_list_mutex
+    since the release before page_cleaner_flush_pages_recommendation() */
+    size_t recommendation_moved;
+    /** part of recommendation_wait_ns of recommendation_moved */
+    ulonglong recommendation_moved_wait_ns;
+    /** successful mysql_mutex_trylock() right after a scan released
+    buf_pool.flush_list_mutex */
+    size_t recommendation_warm;
+    /** time of these mysql_mutex_trylock(), in nanoseconds */
+    ulonglong recommendation_warm_wait_ns;
+    /** scans on another CPU than the one that ended the wait for
+    buf_pool.do_flush_list */
+    size_t recommendation_migrated;
+    /** part of recommendation_wait_ns of recommendation_migrated */
+    ulonglong recommendation_migrated_wait_ns;
+    /** time from the end of the wait for buf_pool.do_flush_list to the
+    start of the scans, in nanoseconds */
+    ulonglong recommendation_woken_ns;
+  } it;
+  /** start of the first iteration, from my_interval_timer() */
+  ulonglong origin;
+  /** start of the current iteration, from my_interval_timer() */
+  ulonglong start;
+  /** number of the current iteration */
+  size_t n;
+  /** export_vars.innodb_undo_truncations at the start of the iteration */
+  ulong undo_truncations;
+  /** time to write the lines of the previous iteration, in nanoseconds */
+  ulonglong report_ns;
+  /** process user CPU time at the start of the iteration, in
+  microseconds */
+  ulonglong utime_us;
+  /** process system CPU time at the start of the iteration, in
+  microseconds */
+  ulonglong stime_us;
+  /** process voluntary context switches at the start of the iteration */
+  ulonglong nvcsw;
+  /** process involuntary context switches at the start of the
+  iteration */
+  ulonglong nivcsw;
+  /** page cleaner thread user CPU time at the start of the iteration,
+  in microseconds */
+  ulonglong thread_utime_us;
+  /** page cleaner thread system CPU time at the start of the iteration,
+  in microseconds */
+  ulonglong thread_stime_us;
+  /** page cleaner thread voluntary context switches at the start of
+  the iteration */
+  ulonglong thread_nvcsw;
+  /** page cleaner thread involuntary context switches at the start of
+  the iteration */
+  ulonglong thread_nivcsw;
+  /** srv_get_activity_count() at the start of the iteration */
+  size_t activity_count;
+  /** trx_sys.get_max_trx_id() at the start of the iteration */
+  trx_id_t max_trx_id;
+  /** srv_main_active_loops at the start of the iteration */
+  size_t master_active_loops;
+  /** srv_main_idle_loops at the start of the iteration */
+  size_t master_idle_loops;
+  /** page_cleaner_free_slow at the start of the iteration */
+  size_t free_slow;
+  /** page_cleaner_free_slow_ns at the start of the iteration */
+  ulonglong free_slow_ns;
+  /** page_cleaner_free_waits at the start of the iteration */
+  size_t free_waits;
+  /** page_cleaner_free_wait_ns at the start of the iteration */
+  ulonglong free_wait_ns;
+  /** buf_pool.stat.LRU_waits at the start of the iteration */
+  size_t free_sleeps;
+  /** page_cleaner_free_broadcasts at the start of the iteration */
+  size_t free_broadcasts;
+  /** page_cleaner_free_timeouts at the start of the iteration */
+  size_t free_timeouts;
+  /** page_cleaner_dblwr_batches at the start of the iteration */
+  size_t dblwr_batches;
+  /** page_cleaner_dblwr_pages at the start of the iteration */
+  size_t dblwr_pages;
+  /** page_cleaner_dblwr_batch_ns at the start of the iteration */
+  ulonglong dblwr_batch_ns;
+  /** page_cleaner_dblwr_fsync_ns at the start of the iteration */
+  ulonglong dblwr_fsync_ns;
+  /** page_cleaner_dblwr_waits at the start of the iteration */
+  size_t dblwr_waits;
+  /** page_cleaner_dblwr_wait_ns at the start of the iteration */
+  ulonglong dblwr_wait_ns;
+  /** page_cleaner_wal_calls at the start of the iteration */
+  size_t wal_calls;
+  /** page_cleaner_wal_ns at the start of the iteration */
+  ulonglong wal_ns;
+  /** my_interval_timer() after page_cleaner_log_latch_lock() */
+  ulonglong log_latched;
+  /** buf_pool.flush_list_commits when buf_flush_page_cleaner() released
+  buf_pool.flush_list_mutex before a flush_list batch */
+  uint32_t released_commits;
+  /** page_cleaner_cpu() at the end of the wait for buf_pool.do_flush_list */
+  int woken_cpu;
+  /** my_interval_timer() at the end of the wait for buf_pool.do_flush_list */
+  ulonglong woken;
+  /** last MONITOR_FLUSH_PCT_FOR_LSN value */
+  size_t pct_for_lsn;
+  /** last MONITOR_FLUSH_PCT_FOR_DIRTY value */
+  size_t pct_total;
+  /** last MONITOR_FLUSH_AVG_PAGE_RATE value */
+  size_t avg_page_rate;
+  /** last MONITOR_FLUSH_N_TO_FLUSH_BY_AGE value */
+  size_t pages_for_lsn;
+  /** log_sys.get_lsn_approx() at the start of the iteration */
+  lsn_t lsn;
+  /** buf_pool.stat.n_pages_read at the start of the iteration */
+  size_t n_pages_read;
+  /** buf_pool.stat.n_pages_written at the start of the iteration */
+  size_t n_pages_written;
+  /** furious_requests at the start of the iteration */
+  size_t furious_requests;
+  /** LRU_wakeups at the start of the iteration */
+  size_t LRU_wakeups;
+  /** page_cleaner_wakes at the start of the iteration */
+  size_t wakes[PAGE_CLEANER_WAKES];
+  /** flush_waits_raised at the start of the iteration */
+  size_t flush_waits_raised;
+  /** flush_waits_waited at the start of the iteration */
+  size_t flush_waits_waited;
+  /** flush_waits_immediate at the start of the iteration */
+  size_t flush_waits_immediate;
+  /** log_sys.write_to_log at the start of the iteration */
+  size_t log_writes;
+  /** log_sys.write_lsn at the start of the iteration */
+  lsn_t write_lsn;
+  /** log_sys.get_flushed_lsn() at the start of the iteration */
+  lsn_t flushed_lsn;
+  /** margin_spins at the start of the iteration */
+  size_t margin_spins;
+  /** margin_latch_hold_ns at the start of the iteration */
+  ulonglong margin_latch_hold_ns;
+  /** margin_mutex_hold_ns at the start of the iteration */
+  ulonglong margin_mutex_hold_ns;
+  /** buf_pool.flush_list_commits at the start of the iteration */
+  uint32_t flush_list_commits;
+  /** buf_pool.flush_list_commits_contended at the start of the
+  iteration */
+  uint32_t flush_list_commits_contended;
+  /** mtr_wait_ns at the start of the iteration */
+  ulonglong mtr_wait_ns;
+  /** mtr_contended_hist at the start of the iteration */
+  size_t mtr_contended_hist[4];
+  /** mtr_hold_samples at the start of the iteration */
+  size_t mtr_hold_samples;
+  /** mtr_hold_ns at the start of the iteration */
+  ulonglong mtr_hold_ns;
+  /** flush_wait_sleeps at the start of the iteration */
+  size_t flush_wait_sleeps;
+  /** flush_wait_polls at the start of the iteration */
+  size_t flush_wait_polls;
+  /** margin_calls at the start of the iteration */
+  size_t margin_calls;
+  /** margin_stall_ns at the start of the iteration */
+  ulonglong margin_stall_ns;
+  /** margin_wait_rounds at the start of the iteration */
+  size_t margin_wait_rounds;
+  /** margin_latch_wait_ns at the start of the iteration */
+  ulonglong margin_latch_wait_ns;
+  /** margin_mutex_wait_ns at the start of the iteration */
+  ulonglong margin_mutex_wait_ns;
+  /** margin_mutex_contended at the start of the iteration */
+  size_t margin_mutex_contended;
+  /** flush_wait_latch_wait_ns at the start of the iteration */
+  ulonglong flush_wait_latch_wait_ns;
+  /** flush_wait_mutex_wait_ns at the start of the iteration */
+  ulonglong flush_wait_mutex_wait_ns;
+  /** flush_wait_hold_ns at the start of the iteration */
+  ulonglong flush_wait_hold_ns;
+  /** mtr_log_latch.hist at the start of the iteration */
+  size_t mtr_log_hist[4];
+  /** mtr_log_latch.wait_ns at the start of the iteration */
+  ulonglong mtr_log_wait_ns;
+  /** mtr_log_latch.upgrades at the start of the iteration */
+  size_t mtr_log_upgrades;
+  /** mtr_log_latch.upgrade_wait_ns at the start of the iteration */
+  ulonglong mtr_log_upgrade_wait_ns;
+  /** mtr_log_latch.upgrade_hold_ns at the start of the iteration */
+  ulonglong mtr_log_upgrade_hold_ns;
+  /** mtr_log_latch.full_hold_ns at the start of the iteration */
+  ulonglong log_full_hold_ns;
+  /** mtr_log_latch.full_calls at the start of the iteration */
+  size_t log_full_calls[PAGE_CLEANER_LOG_FULL_ROLES];
+  /** mtr_log_latch.full_ns at the start of the iteration */
+  ulonglong log_full_ns[PAGE_CLEANER_LOG_FULL_ROLES];
+  /** mtr_log_latch.full_ex_wait_ns at the start of the iteration */
+  ulonglong log_full_ex_wait_ns;
+  /** page_cleaner_log_writes at the start of the iteration */
+  size_t log_writes_by[PAGE_CLEANER_LOG_SOURCES];
+  /** page_cleaner_log_syncs at the start of the iteration */
+  size_t log_syncs_by[PAGE_CLEANER_LOG_SOURCES];
+  /** holder_calls at the start of the iteration */
+  size_t holder_calls[PAGE_CLEANER_HOLDERS];
+  /** holder_contended at the start of the iteration */
+  size_t holder_contended[PAGE_CLEANER_HOLDERS];
+  /** holder_wait_ns at the start of the iteration */
+  ulonglong holder_wait_ns[PAGE_CLEANER_HOLDERS];
+  /** holder_hold_ns at the start of the iteration */
+  ulonglong holder_hold_ns[PAGE_CLEANER_HOLDERS];
+} page_cleaner_stat;
+
+/** @return the CPU that runs the calling thread, or -1 if unknown */
+static int page_cleaner_cpu() noexcept
+{
+#ifdef __linux__
+  return sched_getcpu();
+#else
+  return -1;
+#endif
+}
+
+/** buf_flush_ahead(furious=true) calls that raised buf_flush_sync_lsn;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_furious_requests;
+/** page_cleaner_wakeup(true) calls from threads that need a free block;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_LRU_wakeups;
+/** outcomes of the wake-up requests while the page cleaner is idle;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_wakes[PAGE_CLEANER_WAKES];
+/** buf_flush_wait() calls that raised buf_flush_sync_lsn; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_waits_raised;
+/** buf_flush_wait() calls that waited without raising buf_flush_sync_lsn;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_waits_waited;
+/** buf_flush_wait() calls that returned without waiting; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_waits_immediate;
+
+/** buf_flush_wait() rounds that slept on buf_pool.done_flush_list;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_wait_sleeps;
+/** buf_flush_wait() rounds that only waited for pending page writes,
+because another thread had raised buf_flush_sync_lsn; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_wait_polls;
+
+/** time that buf_flush_wait() waited for log_sys.latch after a release,
+in nanoseconds; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_flush_wait_latch_wait_ns;
+/** time that buf_flush_wait() waited for buf_pool.flush_list_mutex after
+a release, in nanoseconds; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_flush_wait_mutex_wait_ns;
+/** time that buf_flush_wait() held buf_pool.flush_list_mutex after
+acquiring it again, in nanoseconds; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_flush_wait_hold_ns;
+
+/** mtr_t::finish_write() waits for shared log_sys.latch after a failed
+rd_lock_try(). Many threads hold the latch at the same time, so the
+counters use fetch_add(). Only contended commits write this cache line. */
+static struct alignas(CPU_LEVEL1_DCACHE_LINESIZE)
+{
+  /** waits by page_cleaner_wait_bucket() */
+  Atomic_relaxed<size_t> hist[4];
+  /** total wait time, in nanoseconds */
+  Atomic_relaxed<ulonglong> wait_ns;
+  /** longest wait since the page cleaner reset it; approximate, because
+  concurrent updates can be lost */
+  Atomic_relaxed<ulonglong> max_wait_ns;
+  /** page_cleaner_mtr_log_upgrade() calls; written under exclusive
+  log_sys.latch */
+  Atomic_relaxed<size_t> upgrades;
+  /** time to acquire exclusive log_sys.latch in those calls,
+  in nanoseconds; written under exclusive log_sys.latch */
+  Atomic_relaxed<ulonglong> upgrade_wait_ns;
+  /** longest of those waits since the page cleaner reset it */
+  Atomic_relaxed<ulonglong> upgrade_max_wait_ns;
+  /** my_interval_timer() after the exclusive log_sys.latch acquisition
+  of page_cleaner_mtr_log_upgrade() or page_cleaner_log_full_latched().
+  Only one thread can hold the exclusive latch, so one value is enough;
+  written and read under exclusive log_sys.latch */
+  Atomic_relaxed<ulonglong> ex_latched;
+  /** hold of exclusive log_sys.latch after page_cleaner_mtr_log_upgrade(),
+  in nanoseconds; written under exclusive log_sys.latch */
+  Atomic_relaxed<ulonglong> upgrade_hold_ns;
+  /** longest of those holds since the page cleaner reset it */
+  Atomic_relaxed<ulonglong> upgrade_max_hold_ns;
+  /** hold of exclusive log_sys.latch by PAGE_CLEANER_LOG_FULL_FIRST,
+  in nanoseconds; written under exclusive log_sys.latch */
+  Atomic_relaxed<ulonglong> full_hold_ns;
+  /** longest of those holds since the page cleaner reset it */
+  Atomic_relaxed<ulonglong> full_max_hold_ns;
+  /** log_t::append_prepare_wait() calls by role */
+  Atomic_relaxed<size_t> full_calls[PAGE_CLEANER_LOG_FULL_ROLES];
+  /** time in log_t::append_prepare_wait() by role, in nanoseconds */
+  Atomic_relaxed<ulonglong> full_ns[PAGE_CLEANER_LOG_FULL_ROLES];
+  /** time to acquire exclusive log_sys.latch in
+  log_t::append_prepare_wait(), in nanoseconds */
+  Atomic_relaxed<ulonglong> full_ex_wait_ns;
+} page_cleaner_mtr_log_latch;
+
+/** page_cleaner_holder_lock() calls; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_holder_calls[PAGE_CLEANER_HOLDERS];
+/** page_cleaner_holder_lock() calls that found buf_pool.flush_list_mutex
+locked; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t>
+  page_cleaner_holder_contended[PAGE_CLEANER_HOLDERS];
+/** time to acquire buf_pool.flush_list_mutex in page_cleaner_holder_lock(),
+in nanoseconds; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong>
+  page_cleaner_holder_wait_ns[PAGE_CLEANER_HOLDERS];
+/** hold time of buf_pool.flush_list_mutex until
+page_cleaner_holder_unlock(), in nanoseconds; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong>
+  page_cleaner_holder_hold_ns[PAGE_CLEANER_HOLDERS];
+
+/** mtr_t::commit_log() waits for buf_pool.flush_list_mutex after a failed
+mysql_mutex_trylock(), in nanoseconds; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_mtr_wait_ns;
+/** longest of those waits since the page cleaner reset it */
+static Atomic_relaxed<ulonglong> page_cleaner_mtr_max_wait_ns;
+/** those waits by page_cleaner_wait_bucket() */
+static Atomic_relaxed<size_t> page_cleaner_mtr_contended_hist[4];
+/** mtr_t::commit_log() holds of buf_pool.flush_list_mutex that were
+timed (1 in page_cleaner_mtr_hold_sample); written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_mtr_hold_samples;
+/** time of those holds, in nanoseconds */
+static Atomic_relaxed<ulonglong> page_cleaner_mtr_hold_ns;
+/** longest of those holds since the page cleaner reset it */
+static Atomic_relaxed<ulonglong> page_cleaner_mtr_max_hold_ns;
+
+/** buf_flush_wait() threads asleep on buf_pool.done_flush_list;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_flush_sleepers;
+/** log_t::checkpoint_margin() calls */
+static Atomic_relaxed<size_t> page_cleaner_margin_calls;
+/** time in log_t::checkpoint_margin(), added when a call ends,
+in nanoseconds */
+static Atomic_relaxed<ulonglong> page_cleaner_margin_stall_ns;
+/** log_t::checkpoint_margin() rounds whose buf_flush_wait() waited;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_margin_wait_rounds;
+/** time that log_t::checkpoint_margin() rounds waited for exclusive
+log_sys.latch, in nanoseconds; written under exclusive log_sys.latch */
+static Atomic_relaxed<ulonglong> page_cleaner_margin_latch_wait_ns;
+/** time that log_t::checkpoint_margin() rounds waited for
+buf_pool.flush_list_mutex, in nanoseconds; written under
+buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_margin_mutex_wait_ns;
+/** log_t::checkpoint_margin() rounds that found
+buf_pool.flush_list_mutex locked; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_margin_mutex_contended;
+/** threads in log_t::checkpoint_margin() */
+static Atomic_relaxed<size_t> page_cleaner_margin_threads;
+/** most threads in log_t::checkpoint_margin() since the page cleaner
+reset it; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_margin_threads_max;
+/** log_t::checkpoint_margin() rounds whose buf_flush_wait() returned
+without waiting; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<size_t> page_cleaner_margin_spins;
+/** time that log_t::checkpoint_margin() rounds held log_sys.latch,
+in nanoseconds; in a round whose buf_flush_wait() waited, only the hold
+until the first release; written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_margin_latch_hold_ns;
+/** time that log_t::checkpoint_margin() rounds held
+buf_pool.flush_list_mutex, in nanoseconds, like margin_latch_hold_ns;
+written under buf_pool.flush_list_mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_margin_mutex_hold_ns;
+
+/** buf_LRU_get_free_block() calls that found buf_pool.free empty and got
+a block; written under buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_slow;
+/** time of those calls from finding buf_pool.free empty to getting a
+block, in nanoseconds; written under buf_pool.mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_free_slow_ns;
+/** those calls that waited for buf_pool.done_free; written under
+buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_waits;
+/** time of those waits, in nanoseconds; written under buf_pool.mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_free_wait_ns;
+/** longest of those waits since the page cleaner reset it */
+static Atomic_relaxed<ulonglong> page_cleaner_free_max_wait_ns;
+/** broadcasts of buf_pool.done_free while at least one thread waited;
+written under buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_broadcasts;
+/** waits for buf_pool.done_free that timed out; written under
+buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_timeouts;
+/** threads that wait for buf_pool.done_free; written under
+buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_waiters;
+/** largest page_cleaner_free_waiters since the page cleaner reset it */
+static Atomic_relaxed<size_t> page_cleaner_free_waiters_max;
+
+/** doublewrite batches; written under buf_dblwr.mutex */
+static Atomic_relaxed<size_t> page_cleaner_dblwr_batches;
+/** pages in the doublewrite batches; written under buf_dblwr.mutex */
+static Atomic_relaxed<size_t> page_cleaner_dblwr_pages;
+/** my_interval_timer() when the running doublewrite batch was submitted;
+written and read under buf_dblwr.mutex */
+static ulonglong page_cleaner_dblwr_submitted;
+/** time from the submission of a doublewrite batch to the end of
+buf_dblwr_t::write_completed(), in nanoseconds; written under
+buf_dblwr.mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_dblwr_batch_ns;
+/** time in fil_flush_file_spaces() of buf_dblwr_t::write_completed(),
+in nanoseconds; written under buf_dblwr.mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_dblwr_fsync_ns;
+/** buf_dblwr_t::flush_buffered_writes() calls that waited for the
+previous batch; written under buf_dblwr.mutex */
+static Atomic_relaxed<size_t> page_cleaner_dblwr_waits;
+/** time of those waits, in nanoseconds; written under buf_dblwr.mutex */
+static Atomic_relaxed<ulonglong> page_cleaner_dblwr_wait_ns;
+
+/** log_write_up_to() calls before page writes (write-ahead logging) */
+static Atomic_relaxed<size_t> page_cleaner_wal_calls;
+/** time of those calls, in nanoseconds */
+static Atomic_relaxed<ulonglong> page_cleaner_wal_ns;
+/** longest of those calls since the page cleaner reset it */
+static Atomic_relaxed<ulonglong> page_cleaner_wal_max_ns;
+
+/** the source of the redo log writes and syncs of the current thread */
+static thread_local page_cleaner_log_source page_cleaner_log_tag;
+/** log_t::write_buf() calls by source; written under exclusive
+log_sys.latch */
+static Atomic_relaxed<size_t>
+  page_cleaner_log_writes[PAGE_CLEANER_LOG_SOURCES];
+/** log_t::flush() calls that made the log durable, by source */
+static Atomic_relaxed<size_t>
+  page_cleaner_log_syncs[PAGE_CLEANER_LOG_SOURCES];
+
+/** @return wait time bucket: less than 2, 20 and 200 microseconds,
+and longer
+@param ns  wait time in nanoseconds */
+static size_t page_cleaner_wait_bucket(ulonglong ns) noexcept
+{ return ns < 2000 ? 0 : ns < 20000 ? 1 : ns < 200000 ? 2 : 3; }
+
+void page_cleaner_mtr_wait(ulonglong start) noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  const ulonglong wait= my_interval_timer() - start;
+  buf_pool.flush_list_commits_contended=
+    buf_pool.flush_list_commits_contended + 1;
+  page_cleaner_mtr_wait_ns= page_cleaner_mtr_wait_ns + wait;
+  if (wait > page_cleaner_mtr_max_wait_ns)
+    page_cleaner_mtr_max_wait_ns= wait;
+  auto &bucket= page_cleaner_mtr_contended_hist[page_cleaner_wait_bucket
+                                                (wait)];
+  bucket= bucket + 1;
+}
+
+void page_cleaner_mtr_hold(ulonglong locked) noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  const ulonglong hold= my_interval_timer() - locked;
+  page_cleaner_mtr_hold_samples= page_cleaner_mtr_hold_samples + 1;
+  page_cleaner_mtr_hold_ns= page_cleaner_mtr_hold_ns + hold;
+  if (hold > page_cleaner_mtr_max_hold_ns)
+    page_cleaner_mtr_max_hold_ns= hold;
+}
+
+void page_cleaner_mtr_log_wait(ulonglong start) noexcept
+{
+  auto &w= page_cleaner_mtr_log_latch;
+  const ulonglong wait= my_interval_timer() - start;
+  w.hist[page_cleaner_wait_bucket(wait)].fetch_add(1);
+  w.wait_ns.fetch_add(wait);
+  if (wait > w.max_wait_ns)
+    w.max_wait_ns= wait;
+}
+
+void page_cleaner_mtr_log_upgrade(ulonglong start) noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+  auto &w= page_cleaner_mtr_log_latch;
+  const ulonglong now= my_interval_timer(), wait= now - start;
+  w.ex_latched= now;
+  w.upgrades= w.upgrades + 1;
+  w.upgrade_wait_ns= w.upgrade_wait_ns + wait;
+  if (wait > w.upgrade_max_wait_ns)
+    w.upgrade_max_wait_ns= wait;
+}
+
+void page_cleaner_mtr_log_upgrade_release() noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+  auto &w= page_cleaner_mtr_log_latch;
+  const ulonglong hold= my_interval_timer() - w.ex_latched;
+  w.upgrade_hold_ns= w.upgrade_hold_ns + hold;
+  if (hold > w.upgrade_max_hold_ns)
+    w.upgrade_max_hold_ns= hold;
+}
+
+void page_cleaner_log_full_latched() noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+  page_cleaner_mtr_log_latch.ex_latched= my_interval_timer();
+}
+
+void page_cleaner_log_full_release() noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+  auto &w= page_cleaner_mtr_log_latch;
+  const ulonglong hold= my_interval_timer() - w.ex_latched;
+  w.full_hold_ns= w.full_hold_ns + hold;
+  if (hold > w.full_max_hold_ns)
+    w.full_max_hold_ns= hold;
+}
+
+void page_cleaner_log_full_wait(page_cleaner_log_full_role role,
+                                ulonglong start, ulonglong ex_wait) noexcept
+{
+  auto &w= page_cleaner_mtr_log_latch;
+  w.full_calls[role].fetch_add(1);
+  w.full_ns[role].fetch_add(my_interval_timer() - start);
+  if (ex_wait)
+    w.full_ex_wait_ns.fetch_add(ex_wait);
+}
+
+ulonglong page_cleaner_holder_lock(page_cleaner_holder holder) noexcept
+{
+  const ulonglong start= my_interval_timer();
+  const bool contended= mysql_mutex_trylock(&buf_pool.flush_list_mutex);
+  if (contended)
+    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  const ulonglong now= my_interval_timer();
+  auto &calls= page_cleaner_holder_calls[holder];
+  calls= calls + 1;
+  if (contended)
+  {
+    auto &c= page_cleaner_holder_contended[holder];
+    c= c + 1;
+  }
+  auto &wait_ns= page_cleaner_holder_wait_ns[holder];
+  wait_ns= wait_ns + (now - start);
+  return now;
+}
+
+void page_cleaner_holder_unlock(page_cleaner_holder holder, ulonglong locked,
+                                ulonglong released) noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  auto &hold_ns= page_cleaner_holder_hold_ns[holder];
+  hold_ns= hold_ns + ((released ? released : my_interval_timer()) - locked);
+  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+}
+
+void page_cleaner_free_block(ulonglong start, ulonglong waited) noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.mutex);
+  const ulonglong now= my_interval_timer();
+  page_cleaner_free_slow= page_cleaner_free_slow + 1;
+  page_cleaner_free_slow_ns= page_cleaner_free_slow_ns + (now - start);
+  if (waited)
+  {
+    const ulonglong wait= now - waited;
+    page_cleaner_free_waits= page_cleaner_free_waits + 1;
+    page_cleaner_free_wait_ns= page_cleaner_free_wait_ns + wait;
+    if (wait > page_cleaner_free_max_wait_ns)
+      page_cleaner_free_max_wait_ns= wait;
+    ut_ad(page_cleaner_free_waiters);
+    page_cleaner_free_waiters= page_cleaner_free_waiters - 1;
+  }
+}
+
+void page_cleaner_free_wait_start() noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.mutex);
+  const size_t waiters= page_cleaner_free_waiters + 1;
+  page_cleaner_free_waiters= waiters;
+  if (waiters > page_cleaner_free_waiters_max)
+    page_cleaner_free_waiters_max= waiters;
+}
+
+void page_cleaner_free_timeout() noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.mutex);
+  page_cleaner_free_timeouts= page_cleaner_free_timeouts + 1;
+}
+
+void page_cleaner_free_broadcast() noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.mutex);
+  if (page_cleaner_free_waiters)
+    page_cleaner_free_broadcasts= page_cleaner_free_broadcasts + 1;
+}
+
+void page_cleaner_dblwr_wait(ulonglong start) noexcept
+{
+  page_cleaner_dblwr_waits= page_cleaner_dblwr_waits + 1;
+  page_cleaner_dblwr_wait_ns=
+    page_cleaner_dblwr_wait_ns + (my_interval_timer() - start);
+}
+
+void page_cleaner_dblwr_batch(size_t pages) noexcept
+{
+  page_cleaner_dblwr_submitted= my_interval_timer();
+  page_cleaner_dblwr_batches= page_cleaner_dblwr_batches + 1;
+  page_cleaner_dblwr_pages= page_cleaner_dblwr_pages + pages;
+}
+
+void page_cleaner_dblwr_done(ulonglong fsync_start) noexcept
+{
+  const ulonglong now= my_interval_timer();
+  page_cleaner_dblwr_fsync_ns=
+    page_cleaner_dblwr_fsync_ns + (now - fsync_start);
+  page_cleaner_dblwr_batch_ns=
+    page_cleaner_dblwr_batch_ns + (now - page_cleaner_dblwr_submitted);
+}
+
+void page_cleaner_log_source_set(page_cleaner_log_source source) noexcept
+{
+  page_cleaner_log_tag= source;
+}
+
+void page_cleaner_log_written() noexcept
+{
+  auto &writes= page_cleaner_log_writes[page_cleaner_log_tag];
+  writes= writes + 1;
+}
+
+void page_cleaner_log_flushed() noexcept
+{
+  page_cleaner_log_syncs[page_cleaner_log_tag].fetch_add(1);
+}
+
+/** Write and durably flush the redo log before a page write, and add the
+time to the page cleaner counters.
+@param lsn  FIL_PAGE_LSN of the page */
+static ATTRIBUTE_NOINLINE void page_cleaner_log_write_up_to(lsn_t lsn)
+  noexcept
+{
+  const ulonglong start= my_interval_timer();
+  page_cleaner_log_tag= PAGE_CLEANER_LOG_WAL;
+  log_write_up_to(lsn, true);
+  page_cleaner_log_tag= PAGE_CLEANER_LOG_OTHER;
+  const ulonglong ns= my_interval_timer() - start;
+  page_cleaner_wal_calls.fetch_add(1);
+  page_cleaner_wal_ns.fetch_add(ns);
+  if (ns > page_cleaner_wal_max_ns)
+    page_cleaner_wal_max_ns= ns;
+}
+
+void page_cleaner_margin_latch(ulonglong start, ulonglong latched) noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+  page_cleaner_margin_latch_wait_ns=
+    page_cleaner_margin_latch_wait_ns + (latched - start);
+}
+
+ulonglong page_cleaner_margin_enter() noexcept
+{
+  page_cleaner_margin_calls.fetch_add(1);
+  page_cleaner_margin_threads.fetch_add(1);
+  return my_interval_timer();
+}
+
+void page_cleaner_margin_exit(ulonglong start) noexcept
+{
+  page_cleaner_margin_stall_ns.fetch_add(my_interval_timer() - start);
+  page_cleaner_margin_threads.fetch_sub(1);
+}
+
+void page_cleaner_margin_round(ulonglong start, ulonglong latched,
+                               ulonglong mutex_start, ulonglong locked,
+                               bool contended, ulonglong released) noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  if (!released)
+  {
+    released= my_interval_timer();
+    page_cleaner_margin_spins= page_cleaner_margin_spins + 1;
+  }
+  else
+    page_cleaner_margin_wait_rounds= page_cleaner_margin_wait_rounds + 1;
+  page_cleaner_margin_latch_wait_ns=
+    page_cleaner_margin_latch_wait_ns + (latched - start);
+  page_cleaner_margin_mutex_wait_ns=
+    page_cleaner_margin_mutex_wait_ns + (locked - mutex_start);
+  if (contended)
+    page_cleaner_margin_mutex_contended=
+      page_cleaner_margin_mutex_contended + 1;
+  page_cleaner_margin_latch_hold_ns=
+    page_cleaner_margin_latch_hold_ns + (released - latched);
+  page_cleaner_margin_mutex_hold_ns=
+    page_cleaner_margin_mutex_hold_ns + (released - locked);
+  const size_t threads= page_cleaner_margin_threads;
+  if (threads > page_cleaner_margin_threads_max)
+    page_cleaner_margin_threads_max= threads;
+}
+
+/** Acquire buf_pool.flush_list_mutex for a flush_list batch, and account
+the time to acquire it.
+@param entry  whether this is the acquisition at the entry of the batch
+@return the time of the acquisition, from my_interval_timer() */
+static ulonglong page_cleaner_flush_list_lock(bool entry) noexcept
+{
+  auto &it= page_cleaner_stat.it;
+  const ulonglong start= my_interval_timer();
+  const bool contended= mysql_mutex_trylock(&buf_pool.flush_list_mutex);
+  if (contended)
+    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  const ulonglong now= my_interval_timer(), wait= now - start;
+  it.flush_list_locks++;
+  it.flush_list_wait_ns+= wait;
+  if (entry)
+    it.flush_list_entry_wait_ns+= wait;
+  if (wait > it.flush_list_max_wait_ns)
+    it.flush_list_max_wait_ns= wait;
+  if (contended)
+  {
+    it.flush_list_contended++;
+    it.flush_list_contended_hist[page_cleaner_wait_bucket(wait)]++;
+  }
+  return now;
+}
+
+/** Acquire buf_pool.mutex in the page cleaner or in a flush batch, and
+account the time to acquire it when another thread holds it. */
+static void page_cleaner_pool_lock() noexcept
+{
+  auto &it= page_cleaner_stat.it;
+  if (mysql_mutex_trylock(&buf_pool.mutex))
+  {
+    const ulonglong start= my_interval_timer();
+    mysql_mutex_lock(&buf_pool.mutex);
+    const ulonglong wait= my_interval_timer() - start;
+    it.pool_contended++;
+    it.pool_wait_ns+= wait;
+    if (wait > it.pool_max_wait_ns)
+      it.pool_max_wait_ns= wait;
+  }
+  it.pool_locks++;
+}
+
+/** Acquire exclusive log_sys.latch in a page cleaner checkpoint path, and
+account the time to acquire it. */
+static void page_cleaner_log_latch_lock() noexcept
+{
+  auto &it= page_cleaner_stat.it;
+  const ulonglong start= my_interval_timer();
+  log_sys.latch.wr_lock();
+  const ulonglong now= my_interval_timer(), wait= now - start;
+  page_cleaner_stat.log_latched= now;
+  it.log_latch_locks++;
+  it.log_latch_wait_ns+= wait;
+  if (wait > it.log_latch_max_wait_ns)
+    it.log_latch_max_wait_ns= wait;
+}
+
+/** Account a hold of exclusive log_sys.latch in a page cleaner checkpoint
+path, before the caller releases it. */
+static void page_cleaner_log_latch_hold() noexcept
+{
+  auto &it= page_cleaner_stat.it;
+  const ulonglong hold= my_interval_timer() - page_cleaner_stat.log_latched;
+  it.log_latch_hold_ns+= hold;
+  if (hold > it.log_latch_max_hold_ns)
+    it.log_latch_max_hold_ns= hold;
+}
+
+/** Account a hold of buf_pool.flush_list_mutex by a flush_list batch.
+@param since  page_cleaner_flush_list_lock() or the start of the batch */
+static void page_cleaner_flush_list_hold(ulonglong since) noexcept
+{
+  auto &it= page_cleaner_stat.it;
+  const ulonglong hold= my_interval_timer() - since;
+  it.flush_list_hold_ns+= hold;
+  if (hold > it.flush_list_max_hold_ns)
+    it.flush_list_max_hold_ns= hold;
+}
+
 /* @} */
 
 #ifdef UNIV_DEBUG
@@ -162,6 +1099,8 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
 {
   mysql_mutex_assert_owner(&flush_list_mutex);
   ut_d(buf_flush_validate_skip());
+  if (for_LRU)
+    page_cleaner_LRU_wakeups= page_cleaner_LRU_wakeups + 1;
   if (!page_cleaner_idle())
   {
     if (for_LRU)
@@ -198,10 +1137,19 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
   - by allowing last_activity_count to updated when page-cleaner is made
     active and has work to do. This ensures that the last_activity signal
     is consumed by the page-cleaner before the next one is generated. */
-  if (for_LRU ||
-      (pct_lwm != 0.0 && (pct_lwm <= dirty_pct ||
-                          last_activity_count == srv_get_activity_count())) ||
-      srv_max_buf_pool_modified_pct <= dirty_pct)
+  page_cleaner_wake wake;
+  if (for_LRU)
+    wake= PAGE_CLEANER_WAKE_LRU;
+  else if (pct_lwm != 0.0 && pct_lwm <= dirty_pct)
+    wake= PAGE_CLEANER_WAKE_DIRTY_LWM;
+  else if (pct_lwm != 0.0 && last_activity_count == srv_get_activity_count())
+    wake= PAGE_CLEANER_WAKE_ACTIVITY;
+  else if (srv_max_buf_pool_modified_pct <= dirty_pct)
+    wake= PAGE_CLEANER_WAKE_MAX_DIRTY;
+  else
+    wake= PAGE_CLEANER_WAKE_IGNORED;
+  page_cleaner_wakes[wake]= page_cleaner_wakes[wake] + 1;
+  if (wake != PAGE_CLEANER_WAKE_IGNORED)
   {
     page_cleaner_idle_flag= false;
     pthread_cond_signal(&do_flush_list);
@@ -805,7 +1753,7 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
       if (lsn > log_sys.get_flushed_lsn())
       {
         mysql_mutex_unlock(&buf_pool.mutex);
-        log_write_up_to(lsn, true);
+        page_cleaner_log_write_up_to(lsn);
         mysql_mutex_lock(&buf_pool.mutex);
       }
     }
@@ -902,7 +1850,7 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
   {
     if (!space->is_temporary() && !space->is_being_imported() &&
         lsn > log_sys.get_flushed_lsn())
-      log_write_up_to(lsn, true);
+      page_cleaner_log_write_up_to(lsn);
     ut_ad(space->is_temporary() || !space->full_crc32() ||
           !buf_page_is_corrupted(true, write_frame, space->flags));
     space->io(IORequest{type, this, slot}, physical_offset(), size,
@@ -962,7 +1910,7 @@ static page_id_t buf_flush_check_neighbors(const fil_space_t &space,
   /* Determine the contiguous dirty area around id. */
   const ulint id_fold= id.fold();
 
-  mysql_mutex_lock(&buf_pool.mutex);
+  page_cleaner_pool_lock();
 
   if (id > low)
   {
@@ -1122,7 +2070,7 @@ static ulint buf_flush_try_neighbors(fil_space_t *space,
     }
 
     const buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(id_fold);
-    mysql_mutex_lock(&buf_pool.mutex);
+    page_cleaner_pool_lock();
 
     if (buf_page_t *b= buf_pool.page_hash.get(id, chain))
     {
@@ -1326,7 +2274,7 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n,
       if (UNIV_UNLIKELY(scanned && !(scanned & 511)))
       {
         mysql_mutex_unlock(&buf_pool.mutex);
-        mysql_mutex_lock(&buf_pool.mutex);
+        page_cleaner_pool_lock();
       }
       continue;
     }
@@ -1349,7 +2297,7 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n,
         continue;
       mysql_mutex_unlock(&buf_pool.mutex);
     reacquire_mutex:
-      mysql_mutex_lock(&buf_pool.mutex);
+      page_cleaner_pool_lock();
       continue;
     }
 
@@ -1391,10 +2339,10 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n,
           last_space_id= space_id;
           if (!space)
           {
-            mysql_mutex_lock(&buf_pool.mutex);
+            page_cleaner_pool_lock();
             goto no_space;
           }
-          mysql_mutex_lock(&buf_pool.mutex);
+          page_cleaner_pool_lock();
           buf_pool.stat.n_pages_written+= p.second;
         }
         else
@@ -1493,6 +2441,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
 
   mysql_mutex_assert_owner(&buf_pool.mutex);
   mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  ulonglong held_since= my_interval_timer();
 
   const auto neighbors= UT_LIST_GET_LEN(buf_pool.LRU) < BUF_LRU_OLD_MIN_LEN
     ? 0 : buf_pool.flush_neighbors;
@@ -1524,6 +2473,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       if (oldest_modification == 1)
       {
       clear:
+        page_cleaner_stat.it.flush_list_clean++;
         buf_pool.delete_from_flush_list(bpage);
       skip:
         bpage= prev;
@@ -1535,6 +2485,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
         Any thread that would remove 'prev' from buf_pool.flush_list
         must adjust the hazard pointer. */
         buf_pool.flush_hp.set(prev);
+        page_cleaner_flush_list_hold(held_since);
         mysql_mutex_unlock(&buf_pool.flush_list_mutex);
         goto next;
       }
@@ -1542,7 +2493,10 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       ut_ad(oldest_modification > 2);
 
       if (!bpage->lock.u_lock_try(true))
+      {
+        page_cleaner_stat.it.flush_list_latched++;
         goto skip;
+      }
 
       ut_ad(!bpage->is_io_fixed());
 
@@ -1571,6 +2525,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       {
         if (last_space_id != space_id)
         {
+          page_cleaner_flush_list_hold(held_since);
           mysql_mutex_unlock(&buf_pool.flush_list_mutex);
           mysql_mutex_unlock(&buf_pool.mutex);
           if (space)
@@ -1578,9 +2533,9 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
           auto p= buf_flush_space(space_id);
           space= p.first;
           last_space_id= space_id;
-          mysql_mutex_lock(&buf_pool.mutex);
+          page_cleaner_pool_lock();
           buf_pool.stat.n_pages_written+= p.second;
-          mysql_mutex_lock(&buf_pool.flush_list_mutex);
+          held_since= page_cleaner_flush_list_lock(false);
         }
         else
           ut_ad(!space);
@@ -1595,6 +2550,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
         buf_flush_discard_page(bpage);
       else
       {
+        page_cleaner_flush_list_hold(held_since);
         mysql_mutex_unlock(&buf_pool.flush_list_mutex);
         do
         {
@@ -1605,14 +2561,14 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
             ++count;
           else
             continue;
-          mysql_mutex_lock(&buf_pool.mutex);
+          page_cleaner_pool_lock();
         }
         while (0);
       }
     }
 
   next:
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    held_since= page_cleaner_flush_list_lock(false);
     bpage= buf_pool.flush_hp.get();
   }
 
@@ -1620,6 +2576,10 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
 
   if (space)
     space->release();
+
+  page_cleaner_stat.it.flush_list_scanned+= scanned;
+  page_cleaner_stat.it.flush_list_written+= count;
+  page_cleaner_flush_list_hold(held_since);
 
   if (scanned)
   {
@@ -1645,7 +2605,7 @@ static ulint buf_flush_list_holding_mutex(ulint max_n= ULINT_UNDEFINED,
   ut_ad(lsn);
   mysql_mutex_assert_owner(&buf_pool.mutex);
 
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  page_cleaner_flush_list_lock(true);
   if (buf_pool.flush_list_active())
   {
 nothing_to_do:
@@ -1683,7 +2643,7 @@ nothing_to_do:
 static ulint buf_flush_list(ulint max_n= ULINT_UNDEFINED,
                             lsn_t lsn= LSN_MAX) noexcept
 {
-  mysql_mutex_lock(&buf_pool.mutex);
+  page_cleaner_pool_lock();
   ulint n= buf_flush_list_holding_mutex(max_n, lsn);
   mysql_mutex_unlock(&buf_pool.mutex);
   buf_dblwr.flush_buffered_writes();
@@ -1789,6 +2749,7 @@ done:
   buf_pool.stat.n_pages_written+= n_flush;
 
   buf_pool.try_LRU_scan= true;
+  page_cleaner_free_broadcast();
   pthread_cond_broadcast(&buf_pool.done_free);
   mysql_mutex_unlock(&buf_pool.mutex);
 
@@ -1829,9 +2790,12 @@ static ulint buf_flush_LRU(ulint max_n) noexcept
     buf_do_LRU_batch(0, &n);
 
   evicted+= n.evicted;
+  page_cleaner_stat.it.lru_flushed+= pages;
+  page_cleaner_stat.it.lru_evicted+= evicted;
   if (evicted)
   {
     buf_pool.try_LRU_scan= true;
+    page_cleaner_free_broadcast();
     pthread_cond_broadcast(&buf_pool.done_free);
   }
   else if (!pages && !buf_pool.try_LRU_scan)
@@ -1899,6 +2863,7 @@ inline void log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
 #endif
   {
     ut_ad(!is_mmap());
+    page_cleaner_log_latch_hold();
     latch.wr_unlock();
     log_write_and_flush_prepare();
     resizing= resize_lsn.load(std::memory_order_relaxed);
@@ -1918,7 +2883,7 @@ inline void log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
 
     if (!log_write_through)
       ut_a(log.flush());
-    latch.wr_lock();
+    page_cleaner_log_latch_lock();
     resizing= resize_lsn.load(std::memory_order_relaxed);
   }
 
@@ -2012,6 +2977,7 @@ inline void log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     writer_update(false);
   }
 
+  page_cleaner_log_latch_hold();
   log_resize_release();
 
   if (UNIV_LIKELY(resizing <= 1));
@@ -2043,6 +3009,7 @@ static void log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
   {
     /* Do nothing, because nothing was logged (other than a
     FILE_CHECKPOINT record) since the previous checkpoint. */
+    page_cleaner_log_latch_hold();
     log_sys.latch.wr_unlock();
     return;
   }
@@ -2061,6 +3028,7 @@ static void log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
   mtr_t::commit() in other threads will be blocked,
   and no pages can be added to buf_pool.flush_list. */
   const lsn_t flush_lsn{fil_names_clear(oldest_lsn)};
+  page_cleaner_stat.it.checkpoint_redo+= flush_lsn - end_lsn;
   ut_ad(flush_lsn >= end_lsn +
         SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted());
   ut_ad(flush_lsn > log_sys.get_flushed_lsn());
@@ -2072,9 +3040,12 @@ static void log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
 #endif
   else
   {
+    page_cleaner_log_latch_hold();
     log_sys.latch.wr_unlock();
+    page_cleaner_log_tag= PAGE_CLEANER_LOG_CKPT;
     log_write_up_to(flush_lsn, true);
-    log_sys.latch.wr_lock();
+    page_cleaner_log_tag= PAGE_CLEANER_LOG_OTHER;
+    page_cleaner_log_latch_lock();
   }
 
   ut_ad(oldest_lsn > log_sys.last_checkpoint_lsn);
@@ -2123,7 +3094,7 @@ static void log_checkpoint() noexcept
   fil_flush_file_spaces();
   binlog_write_up_to_now();
 
-  log_sys.latch.wr_lock();
+  page_cleaner_log_latch_lock();
   const lsn_t end_lsn= log_sys.get_lsn();
   mysql_mutex_lock(&buf_pool.flush_list_mutex);
   const lsn_t oldest_lsn= buf_pool.get_oldest_modification(end_lsn);
@@ -2132,14 +3103,34 @@ static void log_checkpoint() noexcept
   log_checkpoint_low(oldest_lsn, end_lsn);
 }
 
+/** Account a release of buf_pool.flush_list_mutex in buf_flush_wait().
+@param released  the first release; set by the first call
+@param held      the time after acquiring the mutex again, or 0 */
+static void page_cleaner_flush_wait_release(ulonglong &released,
+                                            ulonglong held) noexcept
+{
+  const ulonglong now= my_interval_timer();
+  if (!released)
+    released= now;
+  if (held)
+    page_cleaner_flush_wait_hold_ns=
+      page_cleaner_flush_wait_hold_ns + (now - held);
+}
+
 /** Wait for all dirty pages up to an LSN to be written out.
 NOTE: The calling thread is not allowed to hold any buffer page latches!
 @param lsn       the checkpoint to wait for
-@param checkpoint whether an empty checkpoint needs to be written */
-ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
+@param checkpoint whether an empty checkpoint needs to be written
+@return my_interval_timer() at the first release of log_sys.latch
+@retval 0 if the call returned without waiting */
+ATTRIBUTE_COLD ulonglong buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
 {
   mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
   ut_ad(log_sys.latch_have_wr());
+  bool raised= false;
+  /* first release of log_sys.latch; the time after acquiring
+  buf_pool.flush_list_mutex again */
+  ulonglong released= 0, held= 0;
 
   lsn_t oldest_lsn;
   if (!checkpoint);
@@ -2156,23 +3147,39 @@ ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
     if (buf_flush_sync_lsn < lsn)
     {
     set_target:
+      raised= true;
       buf_flush_sync_lsn= lsn;
     wake:
+      page_cleaner_flush_wait_release(released, held);
+      page_cleaner_flush_wait_sleeps= page_cleaner_flush_wait_sleeps + 1;
       log_sys.latch.wr_unlock();
       ut_ad(buf_page_cleaner_is_active);
       buf_pool.page_cleaner_set_idle(false);
       pthread_cond_signal(&buf_pool.do_flush_list);
       MONITOR_INC(MONITOR_FLUSH_SYNC_WAITS);
+      page_cleaner_flush_sleepers= page_cleaner_flush_sleepers + 1;
       my_cond_wait(&buf_pool.done_flush_list,
                    &buf_pool.flush_list_mutex.m_mutex);
+      page_cleaner_flush_sleepers= page_cleaner_flush_sleepers - 1;
     }
     else
+    {
+      page_cleaner_flush_wait_release(released, held);
+      page_cleaner_flush_wait_polls= page_cleaner_flush_wait_polls + 1;
       log_sys.latch.wr_unlock();
+    }
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
     os_aio_wait_until_no_pending_writes(false);
 
+    const ulonglong start= my_interval_timer();
     log_sys.latch.wr_lock();
+    const ulonglong latched= my_interval_timer();
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    held= my_interval_timer();
+    page_cleaner_flush_wait_latch_wait_ns=
+      page_cleaner_flush_wait_latch_wait_ns + (latched - start);
+    page_cleaner_flush_wait_mutex_wait_ns=
+      page_cleaner_flush_wait_mutex_wait_ns + (held - latched);
 
     if (checkpoint)
     {
@@ -2180,6 +3187,7 @@ ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
       if (lsn != log_sys.last_checkpoint_lsn +
           SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted())
       {
+        raised= true;
         buf_flush_sync_lsn= lsn;
         log_sys.set_check_for_checkpoint(true);
         goto wake;
@@ -2192,6 +3200,18 @@ ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
     buf_flush_sync_lsn= 0;
     pthread_cond_broadcast(&buf_pool.done_flush_list);
   }
+
+  if (held)
+    page_cleaner_flush_wait_hold_ns=
+      page_cleaner_flush_wait_hold_ns + (my_interval_timer() - held);
+  if (raised)
+    page_cleaner_flush_waits_raised= page_cleaner_flush_waits_raised + 1;
+  else if (released)
+    page_cleaner_flush_waits_waited= page_cleaner_flush_waits_waited + 1;
+  else
+    page_cleaner_flush_waits_immediate=
+      page_cleaner_flush_waits_immediate + 1;
+  return released;
 }
 
 /** Initiate more eager page flushing if the log checkpoint age is too old.
@@ -2202,6 +3222,7 @@ ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
   ut_ad(!srv_read_only_mode);
 
   DBUG_EXECUTE_IF("ib_log_checkpoint_avoid_hard", return;);
+  ulonglong locked;
 
   if (!furious)
   {
@@ -2225,7 +3246,9 @@ ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
       return;
 
     /* Signal under buf_pool.flush_list_mutex. */
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    locked= page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_AHEAD);
+    page_cleaner_wakes[PAGE_CLEANER_WAKE_AHEAD]=
+      page_cleaner_wakes[PAGE_CLEANER_WAKE_AHEAD] + 1;
     goto wake;
   }
 
@@ -2235,10 +3258,11 @@ ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
   together by any thread synchronising on buf_pool.flush_list_mutex. */
   if (buf_flush_sync_lsn < lsn)
   {
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    locked= page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_AHEAD);
     if (buf_flush_sync_lsn < lsn)
     {
       buf_flush_sync_lsn= lsn;
+      page_cleaner_furious_requests= page_cleaner_furious_requests + 1;
       /* Request any concurrent threads to wait for this batch to complete,
       in log_free_check(). */
       log_sys.set_check_for_checkpoint(true);
@@ -2248,7 +3272,7 @@ ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
       buf_pool.page_cleaner_set_idle(false);
       pthread_cond_signal(&buf_pool.do_flush_list);
     }
-    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_AHEAD, locked);
   }
 }
 
@@ -2278,7 +3302,7 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
     buf_pool.n_flush_inc();
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
-    mysql_mutex_lock(&buf_pool.mutex);
+    page_cleaner_pool_lock();
     /* Confirm that eviction is needed after acquiring buffer pool mutex. */
     if (buf_pool.need_LRU_eviction())
       /* We intend to only evict pages keeping maximum flush bandwidth for
@@ -2298,18 +3322,24 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
                                    "Waiting to flush the buffer pool");
   }
 
-  if (ulint n_flushed= buf_flush_list(srv_max_io_capacity, lsn))
+  const ulint n_flushed= buf_flush_list(srv_max_io_capacity, lsn);
+  if (n_flushed)
   {
     MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_SYNC_TOTAL_PAGE,
                                  MONITOR_FLUSH_SYNC_COUNT,
                                  MONITOR_FLUSH_SYNC_PAGES, n_flushed);
   }
 
+  ulonglong t= my_interval_timer();
   os_aio_wait_until_no_pending_writes(false);
+  ulonglong t2= my_interval_timer();
+  page_cleaner_stat.it.aio_wait_ns+= t2 - t;
   fil_flush_file_spaces();
+  t= my_interval_timer();
+  page_cleaner_stat.it.furious_fsync_ns+= t - t2;
   binlog_write_up_to_now();
 
-  log_sys.latch.wr_lock();
+  page_cleaner_log_latch_lock();
   const lsn_t newest_lsn= log_sys.get_lsn();
   mysql_mutex_lock(&buf_pool.flush_list_mutex);
   lsn_t measure= buf_pool.get_oldest_modification(0);
@@ -2321,8 +3351,11 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
       SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted())
   {
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    t= my_interval_timer();
     log_checkpoint_low(checkpoint_lsn, newest_lsn);
-    log_sys.latch.wr_lock();
+    page_cleaner_stat.it.checkpoints++;
+    page_cleaner_stat.it.checkpoint_ns+= my_interval_timer() - t;
+    page_cleaner_log_latch_lock();
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
     measure= buf_pool.get_oldest_modification(0);
   }
@@ -2341,10 +3374,14 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
   else
     buf_flush_async_lsn.try_clear_if_at_most(measure);
 
+  page_cleaner_log_latch_hold();
   log_sys.latch.wr_unlock();
+  if (page_cleaner_flush_sleepers > page_cleaner_stat.it.flush_sleepers_max)
+    page_cleaner_stat.it.flush_sleepers_max= page_cleaner_flush_sleepers;
   /* wake up buf_flush_wait() */
   pthread_cond_broadcast(&buf_pool.done_flush_list);
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  page_cleaner_stat.it.furious++;
 }
 
 /** Check if the adaptive flushing threshold is recommended based on
@@ -2359,12 +3396,22 @@ static bool af_needed_for_redo(lsn_t oldest_lsn) noexcept
   buf_flush_page_cleaner() would execute one more timed wait. (Not a
   big problem.) */
 
-  lsn_t age= log_sys.get_lsn_approx() - oldest_lsn;
+  const lsn_t lsn= log_sys.get_lsn_approx();
+  lsn_t age= lsn - oldest_lsn;
   lsn_t af_lwm= static_cast<lsn_t>(srv_adaptive_flushing_lwm *
     static_cast<double>(log_sys.log_capacity) / 100);
 
   /* if age > af_lwm adaptive flushing is recommended */
-  return (age > af_lwm);
+  auto &it= page_cleaner_stat.it;
+  it.af_checks++;
+  it.oldest_lsn= oldest_lsn;
+  it.oldest_lsn_at= lsn;
+  if (age > af_lwm)
+  {
+    it.af_needed++;
+    return true;
+  }
+  return false;
 }
 
 /*********************************************************************//**
@@ -2426,6 +3473,7 @@ static ulint page_cleaner_flush_pages_recommendation(ulint last_pages_in,
                 ? 0 : af_get_pct_for_lsn(cur_lsn - oldest_lsn);
 	time_t curr_time = time(nullptr);
 	const double max_pct = srv_max_buf_pool_modified_pct;
+	page_cleaner_stat.it.recommendation_calls++;
 
 	if (!prev_lsn || !pct_for_lsn) {
 		prev_time = curr_time;
@@ -2487,6 +3535,7 @@ func_exit:
 
 		n_iterations = 0;
 		sum_pages = 0;
+		page_cleaner_stat.it.adaptive_avg_updates++;
 	}
 
 	MONITOR_SET(MONITOR_FLUSH_PCT_FOR_LSN, pct_for_lsn);
@@ -2494,19 +3543,30 @@ func_exit:
 	double total_ratio;
 	if (pct_lwm == 0.0 || max_pct == 0.0) {
 		total_ratio = 1;
+		page_cleaner_stat.it.adaptive_ratio_fixed++;
 	} else {
 		total_ratio = std::max(double(pct_for_lsn) / 100,
 				       (dirty_pct / max_pct));
 	}
 
 	MONITOR_SET(MONITOR_FLUSH_PCT_FOR_DIRTY, ulint(total_ratio * 100));
+	page_cleaner_stat.pct_for_lsn = pct_for_lsn;
+	page_cleaner_stat.pct_total = size_t(total_ratio * 100);
 
 	/* Estimate pages to be flushed for the lsn progress */
 	lsn_t	target_lsn = oldest_lsn
 		+ lsn_avg_rate * buf_flush_lsn_scan_factor;
 	ulint	pages_for_lsn = 0;
-
-	mysql_mutex_lock(&buf_pool.flush_list_mutex);
+	auto&	it = page_cleaner_stat.it;
+	const bool migrated = page_cleaner_cpu()
+		!= page_cleaner_stat.woken_cpu;
+	const ulonglong scan_start = my_interval_timer();
+	const bool contended
+		= mysql_mutex_trylock(&buf_pool.flush_list_mutex);
+	if (contended) {
+		mysql_mutex_lock(&buf_pool.flush_list_mutex);
+	}
+	const ulonglong scan_locked = my_interval_timer();
 
 	for (buf_page_t* b = UT_LIST_GET_LAST(buf_pool.flush_list);
 	     b != NULL;
@@ -2518,7 +3578,38 @@ func_exit:
 			break;
 		}
 	}
+	const ulonglong scan_hold = my_interval_timer() - scan_locked;
+	/* Whether another thread wrote the cache line of the mutex since
+	buf_flush_page_cleaner() released it. Only mtr_t::commit_log() is
+	counted. */
+	const bool moved = buf_pool.flush_list_commits
+		!= page_cleaner_stat.released_commits;
 	mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+	/* Control sample: the same acquisition with a warm cache line */
+	const ulonglong warm_start = my_interval_timer();
+	if (!mysql_mutex_trylock(&buf_pool.flush_list_mutex)) {
+		const ulonglong warm_locked = my_interval_timer();
+		mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+		it.recommendation_warm++;
+		it.recommendation_warm_wait_ns += warm_locked - warm_start;
+	}
+	if (moved) {
+		it.recommendation_moved++;
+		it.recommendation_moved_wait_ns += scan_locked - scan_start;
+	}
+	if (migrated) {
+		it.recommendation_migrated++;
+		it.recommendation_migrated_wait_ns += scan_locked - scan_start;
+	}
+	it.recommendation_woken_ns += scan_start - page_cleaner_stat.woken;
+	it.recommendation_scans++;
+	it.recommendation_scanned += pages_for_lsn;
+	it.recommendation_contended += contended;
+	it.recommendation_wait_ns += scan_locked - scan_start;
+	it.recommendation_hold_ns += scan_hold;
+	if (scan_hold > it.recommendation_max_hold_ns) {
+		it.recommendation_max_hold_ns = scan_hold;
+	}
 
 	pages_for_lsn /= buf_flush_lsn_scan_factor;
 	if (pages_for_lsn < 1) {
@@ -2538,6 +3629,8 @@ func_exit:
 
 	MONITOR_SET(MONITOR_FLUSH_AVG_PAGE_RATE, avg_page_rate);
 	MONITOR_SET(MONITOR_FLUSH_LSN_AVG_RATE, lsn_avg_rate);
+	page_cleaner_stat.avg_page_rate = avg_page_rate;
+	page_cleaner_stat.pages_for_lsn = pages_for_lsn;
 
 	goto func_exit;
 }
@@ -2557,6 +3650,725 @@ bool buf_pool_t::need_LRU_eviction() const noexcept
   return UNIV_UNLIKELY(!try_LRU_scan ||
                        (UT_LIST_GET_LEN(LRU) > BUF_LRU_MIN_LEN &&
                         UT_LIST_GET_LEN(free) < LRU_scan_depth / 2));
+}
+
+/** Name the file system of a path, for the page cleaner setup line.
+@param buf   output buffer
+@param size  size of buf
+@param path  file or directory */
+static void page_cleaner_fs(char *buf, size_t size, const char *path)
+  noexcept
+{
+#ifdef __linux__
+  struct statfs st;
+  if (statfs(path, &st))
+  {
+    snprintf(buf, size, "?");
+    return;
+  }
+  const unsigned long type= static_cast<unsigned long>(st.f_type);
+  const char *name;
+  switch (type) {
+  case 0x01021994: name= "tmpfs"; break;
+  case 0xEF53: name= "ext4"; break;
+  case 0x58465342: name= "xfs"; break;
+  case 0x9123683E: name= "btrfs"; break;
+  case 0x2FC12FC1: name= "zfs"; break;
+  default: name= "other";
+  }
+  snprintf(buf, size, "%s(0x%lx)", name, type);
+#else
+  snprintf(buf, size, "?");
+#endif
+}
+
+/** Check if a file is on the file system of /dev/shm. On Linux, InnoDB
+maps a redo log there as persistent memory, also with
+innodb_log_file_mmap=OFF.
+@param path  file
+@return 1 or 0, or -1 if unknown */
+static int page_cleaner_on_shm(const char *path) noexcept
+{
+#ifdef __linux__
+  struct stat st, shm;
+  if (!stat(path, &st) && !stat("/dev/shm", &shm))
+    return st.st_dev == shm.st_dev;
+#endif
+  return -1;
+}
+
+/** Name the pthread mutex type, for the page cleaner setup line.
+@param mutex  mutex
+@return the type of the mutex */
+static const char *page_cleaner_mutex_kind(const mysql_mutex_t &mutex)
+  noexcept
+{
+#ifdef __GLIBC__
+# ifdef SAFE_MUTEX
+  const pthread_mutex_t &m= mutex.m_mutex.mutex;
+# else
+  const pthread_mutex_t &m= mutex.m_mutex;
+# endif
+  switch (m.__data.__kind & 3) {
+  case PTHREAD_MUTEX_ADAPTIVE_NP: return "adaptive";
+  case PTHREAD_MUTEX_TIMED_NP: return "normal";
+  default: return "other";
+  }
+#else
+  return "?";
+#endif
+}
+
+/** Redo log and data file setup that the page cleaner lines depend on */
+struct page_cleaner_setup
+{
+  lsn_t file_size;
+  int log_mode, system_rotational;
+  unsigned buf_size, write_size;
+  int log_mmap;
+};
+
+/** Write the setup that the page cleaner lines depend on (the redo log
+access mode and file system, the data file mode, and the mutex types),
+if it changed since the previous call. The page cleaner starts before
+the redo log and the system tablespace are ready, so the setup can
+change after the first iteration.
+@param force  whether to write it also if it did not change */
+TPOOL_SUPPRESS_TSAN
+static void page_cleaner_dump_setup(bool force) noexcept
+{
+  static page_cleaner_setup prev;
+  page_cleaner_setup c;
+  memset(static_cast<void*>(&c), 0, sizeof c);
+  c.file_size= log_sys.file_size;
+  c.log_mode= !log_sys.is_mmap() ? 0 : log_sys.is_opened() ? 1 : 2;
+  c.system_rotational= fil_system.sys_space
+    ? int{fil_system.sys_space->is_rotational()} : -1;
+  c.buf_size= log_sys.buf_size;
+  c.write_size= log_sys.write_size;
+  c.log_mmap= log_sys.log_mmap;
+  if (!force && !memcmp(static_cast<const void*>(&c),
+                        static_cast<const void*>(&prev), sizeof c))
+    return;
+  prev= c;
+
+  char log_fs[32], data_fs[32];
+  const std::string log_path= get_log_file_path();
+  page_cleaner_fs(log_fs, sizeof log_fs, log_path.c_str());
+  page_cleaner_fs(data_fs, sizeof data_fs, ".");
+  static const char *const log_modes[]= {"file", "mmap", "pmem"};
+  sql_print_information(
+    "InnoDB: page cleaner setup: log{mode=%s fs=%s shm=%d path=%s"
+    " file_size=" LSN_PF " buf_size=%u write_size=%u mmap_var=%d}"
+    " data{fs=%s system_rotational=%d native_aio=%d"
+    " read_io_threads=%u write_io_threads=%u}"
+    " page_size=%lu flush_log_at_timeout=%u"
+    " mutex{flush_list=%s buf_pool=%s}"
+    " pfs{flush_list=%d buf_pool=%d}",
+    log_modes[c.log_mode], log_fs, page_cleaner_on_shm(log_path.c_str()),
+    log_path.c_str(), c.file_size,
+    c.buf_size, c.write_size, c.log_mmap, data_fs, c.system_rotational,
+    int{srv_use_native_aio}, srv_n_read_io_threads, srv_n_write_io_threads,
+    srv_page_size, srv_flush_log_at_timeout,
+    page_cleaner_mutex_kind(buf_pool.flush_list_mutex),
+    page_cleaner_mutex_kind(buf_pool.mutex),
+    buf_pool.flush_list_mutex.m_psi != nullptr,
+    buf_pool.mutex.m_psi != nullptr);
+}
+
+/** Flushing settings that can change while the server runs */
+struct page_cleaner_config
+{
+  double max_dirty_pct, max_dirty_pct_lwm, adaptive_flushing_lwm;
+  lsn_t log_capacity, max_modified_age_async, max_checkpoint_age;
+  size_t n_blocks;
+  ulong io_capacity, max_io_capacity, flushing_avg_loops, flush_neighbors;
+  ulong LRU_scan_depth, flush_log_at_trx_commit;
+  int adaptive_flushing, flush_sync, doublewrite;
+  int log_buffered, log_write_through, data_buffered, data_write_through;
+  uint undo_tablespaces;
+  int undo_log_truncate;
+};
+
+/** Write the flushing settings if they changed since the previous call.
+@param force  whether to write them also if they did not change */
+TPOOL_SUPPRESS_TSAN
+static void page_cleaner_dump_config(bool force) noexcept
+{
+  static page_cleaner_config prev;
+  page_cleaner_config c;
+  memset(static_cast<void*>(&c), 0, sizeof c);
+  c.max_dirty_pct= srv_max_buf_pool_modified_pct;
+  c.max_dirty_pct_lwm= srv_max_dirty_pages_pct_lwm;
+  c.adaptive_flushing_lwm= srv_adaptive_flushing_lwm;
+  c.log_capacity= log_sys.log_capacity;
+  c.max_modified_age_async= log_sys.max_modified_age_async;
+  c.max_checkpoint_age= log_sys.max_checkpoint_age;
+  c.n_blocks= buf_pool.curr_size();
+  c.io_capacity= srv_io_capacity;
+  c.max_io_capacity= srv_max_io_capacity;
+  c.flushing_avg_loops= srv_flushing_avg_loops;
+  c.flush_neighbors= buf_pool.flush_neighbors;
+  c.LRU_scan_depth= buf_pool.LRU_scan_depth;
+  c.flush_log_at_trx_commit= srv_flush_log_at_trx_commit;
+  c.adaptive_flushing= srv_adaptive_flushing;
+  c.flush_sync= srv_flush_sync;
+  c.doublewrite= buf_dblwr.in_use();
+#if defined __linux__ || defined _WIN32
+  c.log_buffered= log_sys.log_buffered;
+#else
+  c.log_buffered= -1;
+#endif
+  c.log_write_through= log_sys.log_write_through;
+  c.data_buffered= fil_system.is_buffered();
+  c.data_write_through= fil_system.is_write_through();
+  c.undo_tablespaces= srv_undo_tablespaces;
+  c.undo_log_truncate= srv_undo_log_truncate;
+
+  if (!force && !memcmp(static_cast<const void*>(&c),
+                        static_cast<const void*>(&prev), sizeof c))
+    return;
+  prev= c;
+  sql_print_information(
+    "InnoDB: page cleaner config: io_capacity=%lu io_capacity_max=%lu"
+    " max_dirty_pages_pct=%.3f max_dirty_pages_pct_lwm=%.3f"
+    " adaptive_flushing=%d adaptive_flushing_lwm=%.3f"
+    " flushing_avg_loops=%lu flush_sync=%d flush_neighbors=%lu"
+    " lru_scan_depth=%lu flush_log_at_trx_commit=%lu doublewrite=%d"
+    " buffer_pool_pages=%zu log{capacity=" LSN_PF " max_modified_age_async="
+    LSN_PF " max_checkpoint_age=" LSN_PF " buffered=%d write_through=%d}"
+    " data{buffered=%d write_through=%d}"
+    " undo{tablespaces=%u log_truncate=%d}",
+    c.io_capacity, c.max_io_capacity, c.max_dirty_pct, c.max_dirty_pct_lwm,
+    c.adaptive_flushing, c.adaptive_flushing_lwm, c.flushing_avg_loops,
+    c.flush_sync, c.flush_neighbors, c.LRU_scan_depth,
+    c.flush_log_at_trx_commit, c.doublewrite, c.n_blocks, c.log_capacity,
+    c.max_modified_age_async, c.max_checkpoint_age, c.log_buffered,
+    c.log_write_through, c.data_buffered, c.data_write_through,
+    c.undo_tablespaces, c.undo_log_truncate);
+}
+
+/** The age of a flushing target.
+@param target   buf_flush_async_lsn or buf_flush_sync_lsn
+@param lsn      current LSN
+@param max_age  log_sys.max_modified_age_async
+@return the age of target in percent of max_age, or 0 if target is not set */
+static double page_cleaner_target(lsn_t target, lsn_t lsn, lsn_t max_age)
+  noexcept
+{
+  return target && max_age
+    ? 100.0 * double(int64_t(lsn - target)) / double(max_age) : 0.0;
+}
+
+/** Write the counters of the previous buf_flush_page_cleaner() iteration
+to the error log, and start a new iteration. The list lengths and LSN
+values are dirty reads. */
+TPOOL_SUPPRESS_TSAN
+static void buf_flush_page_cleaner_report() noexcept
+{
+  auto &s= page_cleaner_stat;
+  const ulonglong now= my_interval_timer();
+  const lsn_t lsn= log_sys.get_lsn_approx();
+  const lsn_t checkpoint= log_sys.last_checkpoint_lsn;
+  const size_t n_read= buf_pool.stat.n_pages_read;
+  const size_t n_written= buf_pool.stat.n_pages_written;
+  const ulong undo_truncations= export_vars.innodb_undo_truncations;
+  ulonglong utime_us= 0, stime_us= 0, nvcsw= 0, nivcsw= 0;
+#ifndef _WIN32
+  struct rusage ru;
+  if (!getrusage(RUSAGE_SELF, &ru))
+  {
+    utime_us= ulonglong(ru.ru_utime.tv_sec) * 1000000 + ru.ru_utime.tv_usec;
+    stime_us= ulonglong(ru.ru_stime.tv_sec) * 1000000 + ru.ru_stime.tv_usec;
+    nvcsw= ulonglong(ru.ru_nvcsw);
+    nivcsw= ulonglong(ru.ru_nivcsw);
+  }
+#endif
+  ulonglong thread_utime_us= 0, thread_stime_us= 0;
+  ulonglong thread_nvcsw= 0, thread_nivcsw= 0;
+#ifdef RUSAGE_THREAD
+  if (!getrusage(RUSAGE_THREAD, &ru))
+  {
+    thread_utime_us=
+      ulonglong(ru.ru_utime.tv_sec) * 1000000 + ru.ru_utime.tv_usec;
+    thread_stime_us=
+      ulonglong(ru.ru_stime.tv_sec) * 1000000 + ru.ru_stime.tv_usec;
+    thread_nvcsw= ulonglong(ru.ru_nvcsw);
+    thread_nivcsw= ulonglong(ru.ru_nivcsw);
+  }
+#endif
+  const size_t activity_count= srv_get_activity_count();
+  const trx_id_t max_trx_id= trx_sys.get_max_trx_id();
+  const size_t master_active_loops= srv_main_active_loops;
+  const size_t master_idle_loops= srv_main_idle_loops;
+  const size_t free_slow= page_cleaner_free_slow;
+  const ulonglong free_slow_ns= page_cleaner_free_slow_ns;
+  const size_t free_waits= page_cleaner_free_waits;
+  const ulonglong free_wait_ns= page_cleaner_free_wait_ns;
+  const ulonglong free_max_wait_ns= page_cleaner_free_max_wait_ns;
+  page_cleaner_free_max_wait_ns= 0;
+  const size_t free_sleeps= buf_pool.stat.LRU_waits;
+  const size_t free_broadcasts= page_cleaner_free_broadcasts;
+  const size_t free_timeouts= page_cleaner_free_timeouts;
+  const size_t free_waiters_max= page_cleaner_free_waiters_max;
+  page_cleaner_free_waiters_max= page_cleaner_free_waiters;
+  const size_t dblwr_batches= page_cleaner_dblwr_batches;
+  const size_t dblwr_pages= page_cleaner_dblwr_pages;
+  const ulonglong dblwr_batch_ns= page_cleaner_dblwr_batch_ns;
+  const ulonglong dblwr_fsync_ns= page_cleaner_dblwr_fsync_ns;
+  const size_t dblwr_waits= page_cleaner_dblwr_waits;
+  const ulonglong dblwr_wait_ns= page_cleaner_dblwr_wait_ns;
+  const size_t wal_calls= page_cleaner_wal_calls;
+  const ulonglong wal_ns= page_cleaner_wal_ns;
+  const ulonglong wal_max_ns= page_cleaner_wal_max_ns;
+  page_cleaner_wal_max_ns= 0;
+  const size_t furious_requests= page_cleaner_furious_requests;
+  const size_t LRU_wakeups= page_cleaner_LRU_wakeups;
+  size_t wakes[PAGE_CLEANER_WAKES];
+  for (size_t i= 0; i < PAGE_CLEANER_WAKES; i++)
+    wakes[i]= page_cleaner_wakes[i];
+  const size_t flush_waits_raised= page_cleaner_flush_waits_raised;
+  const size_t flush_waits_waited= page_cleaner_flush_waits_waited;
+  const size_t flush_waits_immediate= page_cleaner_flush_waits_immediate;
+  const size_t log_writes= log_sys.write_to_log;
+  const lsn_t write_lsn= log_sys.write_lsn;
+  const lsn_t flushed_lsn= log_sys.get_flushed_lsn();
+  const size_t margin_spins= page_cleaner_margin_spins;
+  const ulonglong margin_latch_hold_ns= page_cleaner_margin_latch_hold_ns;
+  const ulonglong margin_mutex_hold_ns= page_cleaner_margin_mutex_hold_ns;
+  const size_t margin_threads_max= page_cleaner_margin_threads_max;
+  page_cleaner_margin_threads_max= 0;
+  const uint32_t flush_list_commits= buf_pool.flush_list_commits;
+  const uint32_t flush_list_commits_contended=
+    buf_pool.flush_list_commits_contended;
+  const ulonglong mtr_wait_ns= page_cleaner_mtr_wait_ns;
+  const ulonglong mtr_max_wait_ns= page_cleaner_mtr_max_wait_ns;
+  page_cleaner_mtr_max_wait_ns= 0;
+  size_t mtr_contended_hist[4];
+  for (size_t i= 0; i < 4; i++)
+    mtr_contended_hist[i]= page_cleaner_mtr_contended_hist[i];
+  const size_t mtr_hold_samples= page_cleaner_mtr_hold_samples;
+  const ulonglong mtr_hold_ns= page_cleaner_mtr_hold_ns;
+  const ulonglong mtr_max_hold_ns= page_cleaner_mtr_max_hold_ns;
+  page_cleaner_mtr_max_hold_ns= 0;
+  const size_t flush_wait_sleeps= page_cleaner_flush_wait_sleeps;
+  const size_t flush_wait_polls= page_cleaner_flush_wait_polls;
+  const size_t margin_calls= page_cleaner_margin_calls;
+  const ulonglong margin_stall_ns= page_cleaner_margin_stall_ns;
+  const size_t margin_wait_rounds= page_cleaner_margin_wait_rounds;
+  const ulonglong margin_latch_wait_ns= page_cleaner_margin_latch_wait_ns;
+  const ulonglong margin_mutex_wait_ns= page_cleaner_margin_mutex_wait_ns;
+  const size_t margin_mutex_contended= page_cleaner_margin_mutex_contended;
+  const ulonglong flush_wait_latch_wait_ns=
+    page_cleaner_flush_wait_latch_wait_ns;
+  const ulonglong flush_wait_mutex_wait_ns=
+    page_cleaner_flush_wait_mutex_wait_ns;
+  const ulonglong flush_wait_hold_ns= page_cleaner_flush_wait_hold_ns;
+  size_t mtr_log_hist[4];
+  for (size_t i= 0; i < 4; i++)
+    mtr_log_hist[i]= page_cleaner_mtr_log_latch.hist[i];
+  const ulonglong mtr_log_wait_ns= page_cleaner_mtr_log_latch.wait_ns;
+  const ulonglong mtr_log_max_wait_ns= page_cleaner_mtr_log_latch.max_wait_ns;
+  page_cleaner_mtr_log_latch.max_wait_ns= 0;
+  const size_t mtr_log_upgrades= page_cleaner_mtr_log_latch.upgrades;
+  const ulonglong mtr_log_upgrade_wait_ns=
+    page_cleaner_mtr_log_latch.upgrade_wait_ns;
+  const ulonglong mtr_log_upgrade_max_wait_ns=
+    page_cleaner_mtr_log_latch.upgrade_max_wait_ns;
+  page_cleaner_mtr_log_latch.upgrade_max_wait_ns= 0;
+  const ulonglong mtr_log_upgrade_hold_ns=
+    page_cleaner_mtr_log_latch.upgrade_hold_ns;
+  const ulonglong mtr_log_upgrade_max_hold_ns=
+    page_cleaner_mtr_log_latch.upgrade_max_hold_ns;
+  page_cleaner_mtr_log_latch.upgrade_max_hold_ns= 0;
+  const ulonglong log_full_hold_ns= page_cleaner_mtr_log_latch.full_hold_ns;
+  const ulonglong log_full_max_hold_ns=
+    page_cleaner_mtr_log_latch.full_max_hold_ns;
+  page_cleaner_mtr_log_latch.full_max_hold_ns= 0;
+  size_t log_full_calls[PAGE_CLEANER_LOG_FULL_ROLES];
+  ulonglong log_full_ns[PAGE_CLEANER_LOG_FULL_ROLES];
+  for (size_t i= 0; i < PAGE_CLEANER_LOG_FULL_ROLES; i++)
+  {
+    log_full_calls[i]= page_cleaner_mtr_log_latch.full_calls[i];
+    log_full_ns[i]= page_cleaner_mtr_log_latch.full_ns[i];
+  }
+  const ulonglong log_full_ex_wait_ns=
+    page_cleaner_mtr_log_latch.full_ex_wait_ns;
+  size_t log_writes_by[PAGE_CLEANER_LOG_SOURCES];
+  size_t log_syncs_by[PAGE_CLEANER_LOG_SOURCES];
+  for (size_t i= 0; i < PAGE_CLEANER_LOG_SOURCES; i++)
+  {
+    log_writes_by[i]= page_cleaner_log_writes[i];
+    log_syncs_by[i]= page_cleaner_log_syncs[i];
+  }
+  size_t holder_calls[PAGE_CLEANER_HOLDERS];
+  size_t holder_contended[PAGE_CLEANER_HOLDERS];
+  ulonglong holder_wait_ns[PAGE_CLEANER_HOLDERS];
+  ulonglong holder_hold_ns[PAGE_CLEANER_HOLDERS];
+  for (size_t i= 0; i < PAGE_CLEANER_HOLDERS; i++)
+  {
+    holder_calls[i]= page_cleaner_holder_calls[i];
+    holder_contended[i]= page_cleaner_holder_contended[i];
+    holder_wait_ns[i]= page_cleaner_holder_wait_ns[i];
+    holder_hold_ns[i]= page_cleaner_holder_hold_ns[i];
+  }
+
+  if (!s.start)
+  {
+    s.origin= now;
+    page_cleaner_dump_setup(true);
+    page_cleaner_dump_config(true);
+  }
+  else
+  {
+    page_cleaner_dump_setup(false);
+    page_cleaner_dump_config(false);
+    const size_t n_dirty= UT_LIST_GET_LEN(buf_pool.flush_list);
+    const size_t n_free= UT_LIST_GET_LEN(buf_pool.free);
+    const size_t n_LRU= UT_LIST_GET_LEN(buf_pool.LRU);
+    const lsn_t async_age= log_sys.max_modified_age_async;
+    const lsn_t max_age= log_sys.max_checkpoint_age;
+    const lsn_t age= lsn - checkpoint;
+    constexpr ulonglong us= 1000;
+    const char *path= s.it.furious ? "furious"
+      : s.it.lru_urgent ? "lru"
+      : s.it.async ? "async"
+      : s.it.idle ? "idle"
+      : s.it.adaptive ? "adaptive" : "none";
+    const char *wait= s.it.waits_signalled ? "signal"
+      : s.it.waits_timeout ? "timeout"
+      : s.it.waits_idle ? "idle"
+      : s.it.waits_skipped ? "skip" : "none";
+    char adaptive[192];
+    char holders[PAGE_CLEANER_HOLDERS][128];
+    for (size_t i= 0; i < PAGE_CLEANER_HOLDERS; i++)
+      snprintf(holders[i], sizeof *holders,
+               "{calls=%zu contended=%zu wait_us=%llu hold_us=%llu}",
+               holder_calls[i] - s.holder_calls[i],
+               holder_contended[i] - s.holder_contended[i],
+               (holder_wait_ns[i] - s.holder_wait_ns[i]) / us,
+               (holder_hold_ns[i] - s.holder_hold_ns[i]) / us);
+    const lsn_t async_target= buf_flush_async_lsn.load();
+    const lsn_t sync_target= buf_flush_sync_lsn;
+    if (s.it.adaptive)
+      snprintf(adaptive, sizeof adaptive,
+               " adaptive{req=%zu pct_lsn=%zu pct_total=%zu avg_rate=%zu"
+               " by_age=%zu lsn_rate=" LSN_PF " ratio_fixed=%zu"
+               " avg_updates=%zu}",
+               s.it.adaptive_requested, s.pct_for_lsn, s.pct_total,
+               s.avg_page_rate, s.pages_for_lsn, lsn_avg_rate,
+               s.it.adaptive_ratio_fixed, s.it.adaptive_avg_updates);
+    else
+      adaptive[0]= '\0';
+
+    /* vprint_msg_to_log() formats into 1024 bytes, so the iteration is
+    written as 6 lines with the same n. Each field is key=value, and
+    key{...} groups fields. */
+    const ulonglong t= (s.start - s.origin) / 1000000;
+    /* The age that af_needed_for_redo() compares with
+    innodb_adaptive_flushing_lwm, in percent of log_sys.log_capacity */
+    const lsn_t capacity= log_sys.log_capacity;
+    const double af_age= capacity && s.it.oldest_lsn &&
+      s.it.oldest_lsn < s.it.oldest_lsn_at
+      ? 100.0 * double(s.it.oldest_lsn_at - s.it.oldest_lsn) /
+      double(capacity) : 0.0;
+    const ulonglong report_start= my_interval_timer();
+    sql_print_information(
+      "InnoDB: page cleaner: n=%zu t=%llu us=%llu path=%s wait=%s wait_us=%llu"
+      " flush_list{scanned=%zu clean=%zu latched=%zu written=%zu}"
+      " lru{flushed=%zu evicted=%zu}%s"
+      " io_us{aio=%llu fsync=%llu ckpt=%llu} ckpt=%zu ckpt_redo=" LSN_PF
+      " pages{read=%zu written=%zu} undo_truncations=%lu activity=%zu"
+      " trx_ids=%llu redo=" LSN_PF
+      " log{writes=%zu written=" LSN_PF " flushed=" LSN_PF "}"
+      " lsn=" LSN_PF " ckpt_lsn=" LSN_PF
+      " age_async_pct=%.1f age_max_pct=%.1f"
+      " target{async_lsn=" LSN_PF " async_pct=%.1f sync_lsn=" LSN_PF
+      " sync_pct=%.1f}"
+      " dirty=%zu dirty_pct=%.2f free=%zu LRU=%zu report_us=%llu",
+      s.n, t, (now - s.start) / us, path, wait, s.it.wait_ns / us,
+      s.it.flush_list_scanned, s.it.flush_list_clean,
+      s.it.flush_list_latched, s.it.flush_list_written,
+      s.it.lru_flushed, s.it.lru_evicted, adaptive,
+      s.it.aio_wait_ns / us, s.it.furious_fsync_ns / us,
+      s.it.checkpoint_ns / us, s.it.checkpoints, s.it.checkpoint_redo,
+      n_read - s.n_pages_read, n_written - s.n_pages_written,
+      undo_truncations - s.undo_truncations,
+      activity_count - s.activity_count,
+      ulonglong(max_trx_id - s.max_trx_id),
+      lsn - s.lsn, log_writes - s.log_writes, write_lsn - s.write_lsn,
+      flushed_lsn - s.flushed_lsn, lsn, checkpoint,
+      async_age ? 100.0 * double(age) / double(async_age) : 0.0,
+      max_age ? 100.0 * double(age) / double(max_age) : 0.0,
+      async_target, page_cleaner_target(async_target, lsn, async_age),
+      sync_target, page_cleaner_target(sync_target, lsn, async_age),
+      n_dirty,
+      n_LRU + n_free
+      ? 100.0 * double(n_dirty) / double(n_LRU + n_free) : 0.0,
+      n_free, n_LRU, s.report_ns / us);
+    sql_print_information(
+      "InnoDB: page cleaner cpu: n=%zu t=%llu"
+      " rusage{utime_us=%llu stime_us=%llu nvcsw=%llu nivcsw=%llu}"
+      " thread_rusage{utime_us=%llu stime_us=%llu nvcsw=%llu nivcsw=%llu}"
+      " master{active_loops=%zu idle_loops=%zu}",
+      s.n, t,
+      utime_us - s.utime_us, stime_us - s.stime_us,
+      nvcsw - s.nvcsw, nivcsw - s.nivcsw,
+      thread_utime_us - s.thread_utime_us,
+      thread_stime_us - s.thread_stime_us,
+      thread_nvcsw - s.thread_nvcsw, thread_nivcsw - s.thread_nivcsw,
+      master_active_loops - s.master_active_loops,
+      master_idle_loops - s.master_idle_loops);
+    sql_print_information(
+      "InnoDB: page cleaner locks: n=%zu t=%llu"
+      " flush_list_mutex{locks=%zu wait_us=%llu max_wait_us=%llu"
+      " entry_wait_us=%llu hold_us=%llu max_hold_us=%llu contended=%zu"
+      " contended_hist{lt2us=%zu lt20us=%zu lt200us=%zu ge200us=%zu}"
+      " mtr_locks=%u mtr_contended=%u"
+      " mtr_contended_hist{lt2us=%zu lt20us=%zu lt200us=%zu ge200us=%zu}"
+      " mtr_wait_us=%llu mtr_max_wait_us=%llu mtr_hold_samples=%zu"
+      " mtr_hold_us=%llu mtr_max_hold_us=%llu}"
+      " holders{ahead%s lru%s sync%s other%s}",
+      s.n, t,
+      s.it.flush_list_locks, s.it.flush_list_wait_ns / us,
+      s.it.flush_list_max_wait_ns / us, s.it.flush_list_entry_wait_ns / us,
+      s.it.flush_list_hold_ns / us, s.it.flush_list_max_hold_ns / us,
+      s.it.flush_list_contended, s.it.flush_list_contended_hist[0],
+      s.it.flush_list_contended_hist[1], s.it.flush_list_contended_hist[2],
+      s.it.flush_list_contended_hist[3],
+      uint32_t(flush_list_commits - s.flush_list_commits),
+      uint32_t(flush_list_commits_contended -
+               s.flush_list_commits_contended),
+      mtr_contended_hist[0] - s.mtr_contended_hist[0],
+      mtr_contended_hist[1] - s.mtr_contended_hist[1],
+      mtr_contended_hist[2] - s.mtr_contended_hist[2],
+      mtr_contended_hist[3] - s.mtr_contended_hist[3],
+      (mtr_wait_ns - s.mtr_wait_ns) / us, mtr_max_wait_ns / us,
+      mtr_hold_samples - s.mtr_hold_samples,
+      (mtr_hold_ns - s.mtr_hold_ns) / us, mtr_max_hold_ns / us,
+      holders[PAGE_CLEANER_HOLDER_AHEAD], holders[PAGE_CLEANER_HOLDER_LRU],
+      holders[PAGE_CLEANER_HOLDER_SYNC], holders[PAGE_CLEANER_HOLDER_OTHER]);
+    sql_print_information(
+      "InnoDB: page cleaner log: n=%zu t=%llu"
+      " log_latch{locks=%zu wait_us=%llu max_wait_us=%llu hold_us=%llu"
+      " max_hold_us=%llu"
+      " mtr_contended_hist{lt2us=%zu lt20us=%zu lt200us=%zu ge200us=%zu}"
+      " mtr_wait_us=%llu mtr_max_wait_us=%llu mtr_upgrades=%zu"
+      " mtr_upgrade_wait_us=%llu mtr_upgrade_max_wait_us=%llu"
+      " mtr_upgrade_hold_us=%llu mtr_upgrade_max_hold_us=%llu}"
+      " log_full{first{calls=%zu us=%llu} ex_wait_us=%llu hold_us=%llu"
+      " max_hold_us=%llu late{calls=%zu us=%llu} ex{calls=%zu us=%llu}}"
+      " log_source{other{writes=%zu syncs=%zu} wal{writes=%zu syncs=%zu}"
+      " master{writes=%zu syncs=%zu} ckpt{writes=%zu syncs=%zu}}",
+      s.n, t,
+      s.it.log_latch_locks, s.it.log_latch_wait_ns / us,
+      s.it.log_latch_max_wait_ns / us, s.it.log_latch_hold_ns / us,
+      s.it.log_latch_max_hold_ns / us,
+      mtr_log_hist[0] - s.mtr_log_hist[0],
+      mtr_log_hist[1] - s.mtr_log_hist[1],
+      mtr_log_hist[2] - s.mtr_log_hist[2],
+      mtr_log_hist[3] - s.mtr_log_hist[3],
+      (mtr_log_wait_ns - s.mtr_log_wait_ns) / us, mtr_log_max_wait_ns / us,
+      mtr_log_upgrades - s.mtr_log_upgrades,
+      (mtr_log_upgrade_wait_ns - s.mtr_log_upgrade_wait_ns) / us,
+      mtr_log_upgrade_max_wait_ns / us,
+      (mtr_log_upgrade_hold_ns - s.mtr_log_upgrade_hold_ns) / us,
+      mtr_log_upgrade_max_hold_ns / us,
+      log_full_calls[PAGE_CLEANER_LOG_FULL_FIRST] -
+      s.log_full_calls[PAGE_CLEANER_LOG_FULL_FIRST],
+      (log_full_ns[PAGE_CLEANER_LOG_FULL_FIRST] -
+       s.log_full_ns[PAGE_CLEANER_LOG_FULL_FIRST]) / us,
+      (log_full_ex_wait_ns - s.log_full_ex_wait_ns) / us,
+      (log_full_hold_ns - s.log_full_hold_ns) / us,
+      log_full_max_hold_ns / us,
+      log_full_calls[PAGE_CLEANER_LOG_FULL_LATE] -
+      s.log_full_calls[PAGE_CLEANER_LOG_FULL_LATE],
+      (log_full_ns[PAGE_CLEANER_LOG_FULL_LATE] -
+       s.log_full_ns[PAGE_CLEANER_LOG_FULL_LATE]) / us,
+      log_full_calls[PAGE_CLEANER_LOG_FULL_EX] -
+      s.log_full_calls[PAGE_CLEANER_LOG_FULL_EX],
+      (log_full_ns[PAGE_CLEANER_LOG_FULL_EX] -
+       s.log_full_ns[PAGE_CLEANER_LOG_FULL_EX]) / us,
+      log_writes_by[PAGE_CLEANER_LOG_OTHER] -
+      s.log_writes_by[PAGE_CLEANER_LOG_OTHER],
+      log_syncs_by[PAGE_CLEANER_LOG_OTHER] -
+      s.log_syncs_by[PAGE_CLEANER_LOG_OTHER],
+      log_writes_by[PAGE_CLEANER_LOG_WAL] -
+      s.log_writes_by[PAGE_CLEANER_LOG_WAL],
+      log_syncs_by[PAGE_CLEANER_LOG_WAL] -
+      s.log_syncs_by[PAGE_CLEANER_LOG_WAL],
+      log_writes_by[PAGE_CLEANER_LOG_MASTER] -
+      s.log_writes_by[PAGE_CLEANER_LOG_MASTER],
+      log_syncs_by[PAGE_CLEANER_LOG_MASTER] -
+      s.log_syncs_by[PAGE_CLEANER_LOG_MASTER],
+      log_writes_by[PAGE_CLEANER_LOG_CKPT] -
+      s.log_writes_by[PAGE_CLEANER_LOG_CKPT],
+      log_syncs_by[PAGE_CLEANER_LOG_CKPT] -
+      s.log_syncs_by[PAGE_CLEANER_LOG_CKPT]);
+    sql_print_information(
+      "InnoDB: page cleaner waits: n=%zu t=%llu"
+      " requests{furious=%zu lru_wake=%zu"
+      " flush_wait{raised=%zu waited=%zu immediate=%zu sleeps=%zu"
+      " polls=%zu latch_wait_us=%llu mutex_wait_us=%llu hold_us=%llu"
+      " sleepers_max=%zu}}"
+      " margin{calls=%zu threads_max=%zu stall_us=%llu spins=%zu"
+      " wait_rounds=%zu latch_wait_us=%llu latch_hold_us=%llu"
+      " mutex_wait_us=%llu mutex_contended=%zu mutex_hold_us=%llu}"
+      " free{slow=%zu slow_us=%llu waits=%zu wait_us=%llu max_wait_us=%llu"
+      " sleeps=%zu broadcasts=%zu timeouts=%zu waiters_max=%zu}"
+      " pool_mutex{locks=%zu contended=%zu wait_us=%llu max_wait_us=%llu}"
+      " dblwr{batches=%zu pages=%zu batch_us=%llu fsync_us=%llu waits=%zu"
+      " wait_us=%llu} wal{calls=%zu us=%llu max_us=%llu}",
+      s.n, t,
+      furious_requests - s.furious_requests, LRU_wakeups - s.LRU_wakeups,
+      flush_waits_raised - s.flush_waits_raised,
+      flush_waits_waited - s.flush_waits_waited,
+      flush_waits_immediate - s.flush_waits_immediate,
+      flush_wait_sleeps - s.flush_wait_sleeps,
+      flush_wait_polls - s.flush_wait_polls,
+      (flush_wait_latch_wait_ns - s.flush_wait_latch_wait_ns) / us,
+      (flush_wait_mutex_wait_ns - s.flush_wait_mutex_wait_ns) / us,
+      (flush_wait_hold_ns - s.flush_wait_hold_ns) / us,
+      s.it.flush_sleepers_max,
+      margin_calls - s.margin_calls, margin_threads_max,
+      (margin_stall_ns - s.margin_stall_ns) / us,
+      margin_spins - s.margin_spins,
+      margin_wait_rounds - s.margin_wait_rounds,
+      (margin_latch_wait_ns - s.margin_latch_wait_ns) / us,
+      (margin_latch_hold_ns - s.margin_latch_hold_ns) / us,
+      (margin_mutex_wait_ns - s.margin_mutex_wait_ns) / us,
+      margin_mutex_contended - s.margin_mutex_contended,
+      (margin_mutex_hold_ns - s.margin_mutex_hold_ns) / us,
+      free_slow - s.free_slow, (free_slow_ns - s.free_slow_ns) / us,
+      free_waits - s.free_waits, (free_wait_ns - s.free_wait_ns) / us,
+      free_max_wait_ns / us, free_sleeps - s.free_sleeps,
+      free_broadcasts - s.free_broadcasts, free_timeouts - s.free_timeouts,
+      free_waiters_max, s.it.pool_locks, s.it.pool_contended,
+      s.it.pool_wait_ns / us, s.it.pool_max_wait_ns / us,
+      dblwr_batches - s.dblwr_batches, dblwr_pages - s.dblwr_pages,
+      (dblwr_batch_ns - s.dblwr_batch_ns) / us,
+      (dblwr_fsync_ns - s.dblwr_fsync_ns) / us,
+      dblwr_waits - s.dblwr_waits, (dblwr_wait_ns - s.dblwr_wait_ns) / us,
+      wal_calls - s.wal_calls, (wal_ns - s.wal_ns) / us, wal_max_ns / us);
+    sql_print_information(
+      "InnoDB: page cleaner adaptive: n=%zu t=%llu"
+      " wakes{lru=%zu dirty_lwm=%zu activity=%zu max_dirty=%zu ahead=%zu"
+      " ignored=%zu} idle{empty=%zu redo=%zu}"
+      " af{checks=%zu needed=%zu oldest_lsn=" LSN_PF " age_pct=%.2f}"
+      " recommendation{calls=%zu scans=%zu scanned=%zu contended=%zu"
+      " wait_ns=%llu hold_ns=%llu max_hold_ns=%llu moved=%zu"
+      " moved_wait_ns=%llu warm=%zu warm_wait_ns=%llu migrated=%zu"
+      " migrated_wait_ns=%llu woken_ns=%llu}",
+      s.n, t,
+      wakes[PAGE_CLEANER_WAKE_LRU] - s.wakes[PAGE_CLEANER_WAKE_LRU],
+      wakes[PAGE_CLEANER_WAKE_DIRTY_LWM] -
+      s.wakes[PAGE_CLEANER_WAKE_DIRTY_LWM],
+      wakes[PAGE_CLEANER_WAKE_ACTIVITY] - s.wakes[PAGE_CLEANER_WAKE_ACTIVITY],
+      wakes[PAGE_CLEANER_WAKE_MAX_DIRTY] -
+      s.wakes[PAGE_CLEANER_WAKE_MAX_DIRTY],
+      wakes[PAGE_CLEANER_WAKE_AHEAD] - s.wakes[PAGE_CLEANER_WAKE_AHEAD],
+      wakes[PAGE_CLEANER_WAKE_IGNORED] - s.wakes[PAGE_CLEANER_WAKE_IGNORED],
+      s.it.idle_empty, s.it.idle_redo, s.it.af_checks, s.it.af_needed,
+      s.it.oldest_lsn, af_age,
+      s.it.recommendation_calls, s.it.recommendation_scans,
+      s.it.recommendation_scanned, s.it.recommendation_contended,
+      s.it.recommendation_wait_ns, s.it.recommendation_hold_ns,
+      s.it.recommendation_max_hold_ns, s.it.recommendation_moved,
+      s.it.recommendation_moved_wait_ns, s.it.recommendation_warm,
+      s.it.recommendation_warm_wait_ns, s.it.recommendation_migrated,
+      s.it.recommendation_migrated_wait_ns, s.it.recommendation_woken_ns);
+    s.report_ns= my_interval_timer() - report_start;
+  }
+
+  s.it= {};
+  s.start= now;
+  s.n++;
+  s.lsn= lsn;
+  s.n_pages_read= n_read;
+  s.n_pages_written= n_written;
+  s.undo_truncations= undo_truncations;
+  s.utime_us= utime_us;
+  s.stime_us= stime_us;
+  s.nvcsw= nvcsw;
+  s.nivcsw= nivcsw;
+  s.thread_utime_us= thread_utime_us;
+  s.thread_stime_us= thread_stime_us;
+  s.thread_nvcsw= thread_nvcsw;
+  s.thread_nivcsw= thread_nivcsw;
+  s.activity_count= activity_count;
+  s.max_trx_id= max_trx_id;
+  s.master_active_loops= master_active_loops;
+  s.master_idle_loops= master_idle_loops;
+  s.free_slow= free_slow;
+  s.free_slow_ns= free_slow_ns;
+  s.free_waits= free_waits;
+  s.free_wait_ns= free_wait_ns;
+  s.free_sleeps= free_sleeps;
+  s.free_broadcasts= free_broadcasts;
+  s.free_timeouts= free_timeouts;
+  s.dblwr_batches= dblwr_batches;
+  s.dblwr_pages= dblwr_pages;
+  s.dblwr_batch_ns= dblwr_batch_ns;
+  s.dblwr_fsync_ns= dblwr_fsync_ns;
+  s.dblwr_waits= dblwr_waits;
+  s.dblwr_wait_ns= dblwr_wait_ns;
+  s.wal_calls= wal_calls;
+  s.wal_ns= wal_ns;
+  s.furious_requests= furious_requests;
+  s.LRU_wakeups= LRU_wakeups;
+  memcpy(s.wakes, wakes, sizeof wakes);
+  s.flush_waits_raised= flush_waits_raised;
+  s.flush_waits_waited= flush_waits_waited;
+  s.flush_waits_immediate= flush_waits_immediate;
+  s.log_writes= log_writes;
+  s.write_lsn= write_lsn;
+  s.flushed_lsn= flushed_lsn;
+  s.margin_spins= margin_spins;
+  s.margin_latch_hold_ns= margin_latch_hold_ns;
+  s.margin_mutex_hold_ns= margin_mutex_hold_ns;
+  s.flush_list_commits= flush_list_commits;
+  s.flush_list_commits_contended= flush_list_commits_contended;
+  s.mtr_wait_ns= mtr_wait_ns;
+  for (size_t i= 0; i < 4; i++)
+    s.mtr_contended_hist[i]= mtr_contended_hist[i];
+  s.mtr_hold_samples= mtr_hold_samples;
+  s.mtr_hold_ns= mtr_hold_ns;
+  s.flush_wait_sleeps= flush_wait_sleeps;
+  s.flush_wait_polls= flush_wait_polls;
+  s.margin_calls= margin_calls;
+  s.margin_stall_ns= margin_stall_ns;
+  s.margin_wait_rounds= margin_wait_rounds;
+  s.margin_latch_wait_ns= margin_latch_wait_ns;
+  s.margin_mutex_wait_ns= margin_mutex_wait_ns;
+  s.margin_mutex_contended= margin_mutex_contended;
+  s.flush_wait_latch_wait_ns= flush_wait_latch_wait_ns;
+  s.flush_wait_mutex_wait_ns= flush_wait_mutex_wait_ns;
+  s.flush_wait_hold_ns= flush_wait_hold_ns;
+  for (size_t i= 0; i < 4; i++)
+    s.mtr_log_hist[i]= mtr_log_hist[i];
+  s.mtr_log_wait_ns= mtr_log_wait_ns;
+  s.mtr_log_upgrades= mtr_log_upgrades;
+  s.mtr_log_upgrade_wait_ns= mtr_log_upgrade_wait_ns;
+  s.mtr_log_upgrade_hold_ns= mtr_log_upgrade_hold_ns;
+  s.log_full_hold_ns= log_full_hold_ns;
+  for (size_t i= 0; i < PAGE_CLEANER_LOG_FULL_ROLES; i++)
+  {
+    s.log_full_calls[i]= log_full_calls[i];
+    s.log_full_ns[i]= log_full_ns[i];
+  }
+  s.log_full_ex_wait_ns= log_full_ex_wait_ns;
+  for (size_t i= 0; i < PAGE_CLEANER_LOG_SOURCES; i++)
+  {
+    s.log_writes_by[i]= log_writes_by[i];
+    s.log_syncs_by[i]= log_syncs_by[i];
+  }
+  for (size_t i= 0; i < PAGE_CLEANER_HOLDERS; i++)
+  {
+    s.holder_calls[i]= holder_calls[i];
+    s.holder_contended[i]= holder_contended[i];
+    s.holder_wait_ns[i]= holder_wait_ns[i];
+    s.holder_hold_ns[i]= holder_hold_ns[i];
+  }
 }
 
 #if defined __aarch64__&&defined __GNUC__&&__GNUC__==4&&!defined __clang__
@@ -2584,6 +4396,7 @@ static void buf_flush_page_cleaner() noexcept
 
   for (;;)
   {
+    buf_flush_page_cleaner_report();
     DBUG_EXECUTE_IF("ib_page_cleaner_sleep",
     {
       std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -2610,6 +4423,7 @@ static void buf_flush_page_cleaner() noexcept
       if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
         break;
 
+      const ulonglong wait_start= my_interval_timer();
       if (buf_pool.page_cleaner_idle() &&
           (!UT_LIST_GET_LEN(buf_pool.flush_list) ||
            srv_max_dirty_pages_pct_lwm == 0.0))
@@ -2618,19 +4432,31 @@ static void buf_flush_page_cleaner() noexcept
         /* We are idle; wait for buf_pool.page_cleaner_wakeup() */
         my_cond_wait(&buf_pool.do_flush_list,
                      &buf_pool.flush_list_mutex.m_mutex);
+        page_cleaner_stat.it.waits_idle++;
       }
+      else if (my_cond_timedwait(&buf_pool.do_flush_list,
+                                 &buf_pool.flush_list_mutex.m_mutex,
+                                 &abstime))
+        page_cleaner_stat.it.waits_timeout++;
       else
-        my_cond_timedwait(&buf_pool.do_flush_list,
-                          &buf_pool.flush_list_mutex.m_mutex, &abstime);
+        page_cleaner_stat.it.waits_signalled++;
+      page_cleaner_stat.it.wait_ns+= my_interval_timer() - wait_start;
     }
+    else
+      page_cleaner_stat.it.waits_skipped++;
+    page_cleaner_stat.woken_cpu= page_cleaner_cpu();
+    page_cleaner_stat.woken= my_interval_timer();
     set_timespec(abstime, 1);
 
     lsn_limit= buf_flush_sync_lsn;
     lsn_t oldest_lsn= buf_pool.get_oldest_modification(0);
+    page_cleaner_stat.it.oldest_lsn= oldest_lsn;
+    page_cleaner_stat.it.oldest_lsn_at= log_sys.get_lsn_approx();
 
     if (!oldest_lsn)
     {
     fully_unemployed:
+      page_cleaner_stat.it.idle_empty++;
       if (srv_shutdown_state < SRV_SHUTDOWN_CLEANUP)
         buf_flush_sync_lsn= 0;
     set_idle:
@@ -2658,7 +4484,12 @@ static void buf_flush_page_cleaner() noexcept
         if (log_sys.check_for_checkpoint() ||
             (!srv_startup_is_before_trx_rollback_phase &&
              srv_operation <= SRV_OPERATION_EXPORT_RESTORED))
+        {
+          const ulonglong start= my_interval_timer();
           log_checkpoint();
+          page_cleaner_stat.it.checkpoints++;
+          page_cleaner_stat.it.checkpoint_ns+= my_interval_timer() - start;
+        }
       }
       while (false);
 
@@ -2703,6 +4534,7 @@ static void buf_flush_page_cleaner() noexcept
     }
     else if (buf_pool.need_LRU_eviction())
     {
+      page_cleaner_stat.it.lru_urgent++;
       buf_pool.page_cleaner_set_idle(false);
       buf_pool.n_flush_inc();
       mysql_mutex_unlock(&buf_pool.flush_list_mutex);
@@ -2710,8 +4542,12 @@ static void buf_flush_page_cleaner() noexcept
       /* We must urgently perform some LRU eviction. Page writes are
       only triggered by this thread, whether it is for checkpoint or
       LRU eviction. First, wait for any pending writes to complete. */
-      os_aio_wait_until_no_pending_writes(false);
-      mysql_mutex_lock(&buf_pool.mutex);
+      {
+        const ulonglong start= my_interval_timer();
+        os_aio_wait_until_no_pending_writes(false);
+        page_cleaner_stat.it.aio_wait_ns+= my_interval_timer() - start;
+      }
+      page_cleaner_pool_lock();
     LRU_flush:
       n= buf_flush_LRU(n);
       mysql_mutex_unlock(&buf_pool.mutex);
@@ -2777,10 +4613,14 @@ static void buf_flush_page_cleaner() noexcept
       subsequent buf_flush_ahead() calls observe
       page_cleaner_idle()==true and take the wake path. */
       if (!soft_lsn_limit && !af_needed_for_redo(oldest_lsn))
+      {
+        page_cleaner_stat.it.idle_redo++;
         goto set_idle;
+      }
 
     buf_pool.page_cleaner_set_idle(false);
     buf_pool.n_flush_inc();
+    page_cleaner_stat.released_commits= buf_pool.flush_list_commits;
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
     if (UNIV_UNLIKELY(soft_lsn_limit != 0))
@@ -2795,12 +4635,16 @@ static void buf_flush_page_cleaner() noexcept
       n= srv_io_capacity;
       soft_lsn_limit= LSN_MAX;
     background_flush:
-      mysql_mutex_lock(&buf_pool.mutex);
+      page_cleaner_pool_lock();
       n_flushed= buf_flush_list_holding_mutex(n, soft_lsn_limit);
       MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_BACKGROUND_TOTAL_PAGE,
                                    MONITOR_FLUSH_BACKGROUND_COUNT,
                                    MONITOR_FLUSH_BACKGROUND_PAGES,
                                    n_flushed);
+      if (soft_lsn_limit == LSN_MAX)
+        page_cleaner_stat.it.idle++;
+      else
+        page_cleaner_stat.it.async++;
     }
     else if ((n= page_cleaner_flush_pages_recommendation(last_pages,
                                                          oldest_lsn,
@@ -2809,13 +4653,15 @@ static void buf_flush_page_cleaner() noexcept
                                                          dirty_pct)) != 0)
     {
       const ulint tm= ut_time_ms();
-      mysql_mutex_lock(&buf_pool.mutex);
+      page_cleaner_pool_lock();
       last_pages= n_flushed= buf_flush_list_holding_mutex(n);
       page_cleaner.flush_time+= ut_time_ms() - tm;
       MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_ADAPTIVE_TOTAL_PAGE,
                                    MONITOR_FLUSH_ADAPTIVE_COUNT,
                                    MONITOR_FLUSH_ADAPTIVE_PAGES,
                                    n_flushed);
+      page_cleaner_stat.it.adaptive++;
+      page_cleaner_stat.it.adaptive_requested+= n;
     }
     else if (buf_flush_async_lsn <= oldest_lsn &&
              !buf_pool.need_LRU_eviction())
@@ -2826,8 +4672,10 @@ static void buf_flush_page_cleaner() noexcept
       for checkpoint or LRU eviction flushing. Wait for any pending
       writes of an earlier batch to complete before starting an LRU
       scan to improve the chances that some blocks are clean. */
+      const ulonglong start= my_interval_timer();
       os_aio_wait_until_no_pending_writes(false);
-      mysql_mutex_lock(&buf_pool.mutex);
+      page_cleaner_stat.it.aio_wait_ns+= my_interval_timer() - start;
+      page_cleaner_pool_lock();
     }
 
     n= srv_max_io_capacity;
@@ -2903,10 +4751,11 @@ ATTRIBUTE_COLD void buf_flush_sync_batch(lsn_t lsn, bool checkpoint) noexcept
   tpool::tpool_wait_begin();
   log_sys.latch.wr_lock();
   lsn= std::max(lsn, log_sys.get_lsn());
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
-  buf_flush_wait(lsn, checkpoint);
+  const ulonglong locked=
+    page_cleaner_holder_lock(PAGE_CLEANER_HOLDER_SYNC);
+  const ulonglong released= buf_flush_wait(lsn, checkpoint);
   log_sys.latch.wr_unlock();
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  page_cleaner_holder_unlock(PAGE_CLEANER_HOLDER_SYNC, locked, released);
   tpool::tpool_wait_end();
   thd_wait_end(nullptr);
 }

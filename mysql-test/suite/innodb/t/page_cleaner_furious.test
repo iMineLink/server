@@ -1,0 +1,27 @@
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # MDEV-42556 Page cleaner instrumentation
+--echo #
+--echo # Workload for the page cleaner report lines in the error log:
+--echo # two INSERT batches with pauses (adaptive flushing), then three
+--echo # batches without a pause (furious flushing). The pauses let the
+--echo # page cleaner complete its 1-second cycles.
+--echo #
+
+CREATE TABLE t1 (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  data VARCHAR(1024)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii;
+
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+--real_sleep 3
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+--real_sleep 3
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+INSERT INTO t1 (data) SELECT REPEAT(MD5(RAND(5)), 32) FROM seq_1_to_20000;
+--real_sleep 5
+
+DROP TABLE t1;

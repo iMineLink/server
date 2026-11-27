@@ -1,0 +1,7 @@
+--innodb-buffer-pool-size-max=128m
+--innodb-buffer-pool-size=128m
+--innodb-log-file-size=64m
+--innodb-max-dirty-pages-pct-lwm=75
+--innodb-max-dirty-pages-pct=90
+--innodb-io-capacity=100
+--innodb-io-capacity-max=400

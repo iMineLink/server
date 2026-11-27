@@ -1,0 +1,9 @@
+--innodb-buffer-pool-size=512m
+--innodb-log-file-size=512m
+--innodb-flush-log-at-trx-commit=1
+--innodb-adaptive-flushing=ON
+--innodb-adaptive-flushing-lwm=10
+--innodb-max-dirty-pages-pct=90
+--innodb-max-dirty-pages-pct-lwm=0
+--innodb-io-capacity=100
+--innodb-io-capacity-max=200

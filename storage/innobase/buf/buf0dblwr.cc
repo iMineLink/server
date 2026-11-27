@@ -492,9 +492,11 @@ void buf_dblwr_t::write_completed() noexcept
   if (!--flush_slot->reserved)
   {
     mysql_mutex_unlock(&mutex);
+    const ulonglong fsync_start= my_interval_timer();
     /* This will finish the batch. Sync data files to the disk. */
     fil_flush_file_spaces();
     mysql_mutex_lock(&mutex);
+    page_cleaner_dblwr_done(fsync_start);
 
     /* We can now reuse the doublewrite memory buffer: */
     flush_slot->first_free= 0;
@@ -594,14 +596,25 @@ bool buf_dblwr_t::flush_buffered_writes(const ulint size) noexcept
   const size_t fatal_threshold=
       static_cast<size_t>(srv_fatal_semaphore_wait_threshold);
   size_t log_count= first_log_count;
+  ulonglong wait_start= 0;
 
   for (size_t count= 0;;)
   {
     if (!active_slot->first_free)
+    {
+      if (wait_start)
+        page_cleaner_dblwr_wait(wait_start);
       return false;
+    }
     if (!batch_running)
+    {
+      if (wait_start)
+        page_cleaner_dblwr_wait(wait_start);
       break;
+    }
 
+    if (!wait_start)
+      wait_start= my_interval_timer();
     timespec abstime;
     set_timespec(abstime, 1);
     my_cond_timedwait(&cond, &mutex.m_mutex, &abstime);
@@ -639,6 +652,7 @@ bool buf_dblwr_t::flush_buffered_writes(const ulint size) noexcept
   ut_a(active_slot->first_free == 0);
   batch_running= true;
   const ulint old_first_free= flush_slot->first_free;
+  page_cleaner_dblwr_batch(old_first_free);
   auto write_buf= flush_slot->write_buf;
   const bool multi_batch= block1 + static_cast<uint32_t>(size) != block2 &&
     old_first_free > size;

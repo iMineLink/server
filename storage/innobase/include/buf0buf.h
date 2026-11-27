@@ -1637,6 +1637,13 @@ public:
 
   TPOOL_SUPPRESS_TSAN void add_flush_list_requests(size_t size)
   { flush_list_requests+= size; }
+  /** mtr_t::commit_log() acquisitions of flush_list_mutex; written under
+  flush_list_mutex. The two 32-bit counters fill an alignment gap, so the
+  offsets of the following members do not change. Readers subtract two
+  values modulo 2^32. */
+  Atomic_relaxed<uint32_t> flush_list_commits;
+  /** the part of flush_list_commits that found flush_list_mutex locked */
+  Atomic_relaxed<uint32_t> flush_list_commits_contended;
 private:
   static constexpr unsigned FLUSH_LIST_ACTIVE= 1;
   static constexpr unsigned LRU_FLUSH= 2;

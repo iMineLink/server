@@ -1,0 +1,72 @@
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # MDEV-39824 Adaptive flushing only kicks in when
+--echo # innodb_max_dirty_pages_pct_lwm is exceeded
+--echo #
+--echo # Workload for the page cleaner report lines in the error log.
+--echo # Phase 1: innodb_max_dirty_pages_pct_lwm=0. The checkpoint age
+--echo # exceeds innodb_adaptive_flushing_lwm, but the page cleaner can
+--echo # stay in its untimed idle wait and write no pages.
+--echo # Phase 2: innodb_max_dirty_pages_pct_lwm=1, which wakes the page
+--echo # cleaner and enables adaptive flushing.
+--echo # The pauses between the batches come from the bug report, where
+--echo # the page cleaner wrote some pages in phase 1 without them.
+--echo # The error log gets a marker and the status counters at the end
+--echo # of each phase.
+--echo #
+
+let $err= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+
+CREATE TABLE t1 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  c1 VARCHAR(2000),
+  c2 VARCHAR(2000),
+  c3 VARCHAR(2000)
+) ENGINE=InnoDB;
+
+--exec echo "page_cleaner_adaptive_lwm: phase 1 start" >> $err
+--disable_query_log
+let $i= 80;
+while ($i)
+{
+  INSERT INTO t1(c1,c2,c3)
+  SELECT REPEAT('a',2000), REPEAT('b',2000), REPEAT('c',2000)
+  FROM seq_1_to_500;
+  --real_sleep 0.1
+  dec $i;
+}
+--enable_query_log
+--real_sleep 3
+
+let $status= `SELECT GROUP_CONCAT(LOWER(variable_name), '=', variable_value
+  SEPARATOR ' ') FROM information_schema.global_status
+  WHERE variable_name IN ('INNODB_PAGES_WRITTEN', 'INNODB_CHECKPOINT_AGE',
+                          'INNODB_CHECKPOINT_MAX_AGE')`;
+--exec echo "page_cleaner_adaptive_lwm: phase 1 end $status" >> $err
+
+SET GLOBAL innodb_max_dirty_pages_pct_lwm=1;
+
+--exec echo "page_cleaner_adaptive_lwm: phase 2 start" >> $err
+--disable_query_log
+let $i= 20;
+while ($i)
+{
+  INSERT INTO t1(c1,c2,c3)
+  SELECT REPEAT('x',2000), REPEAT('y',2000), REPEAT('z',2000)
+  FROM seq_1_to_500;
+  --real_sleep 0.1
+  dec $i;
+}
+--enable_query_log
+--real_sleep 3
+
+let $status= `SELECT GROUP_CONCAT(LOWER(variable_name), '=', variable_value
+  SEPARATOR ' ') FROM information_schema.global_status
+  WHERE variable_name IN ('INNODB_PAGES_WRITTEN', 'INNODB_CHECKPOINT_AGE',
+                          'INNODB_CHECKPOINT_MAX_AGE')`;
+--exec echo "page_cleaner_adaptive_lwm: phase 2 end $status" >> $err
+
+SET GLOBAL innodb_max_dirty_pages_pct_lwm=0;
+DROP TABLE t1;

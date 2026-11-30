@@ -411,7 +411,11 @@ got_block:
     LRU list and try to free a block there.  If we are doing for the
     first time we'll scan only tail of the LRU list otherwise we scan
     the whole LRU list. */
-    if (buf_LRU_scan_and_free_block(waited ? ULINT_UNDEFINED : 100))
+    page_cleaner_free_self(true);
+    const bool freed=
+      buf_LRU_scan_and_free_block(waited ? ULINT_UNDEFINED : 100);
+    page_cleaner_free_self(false);
+    if (freed)
       goto retry;
 
     /* Tell other threads that there is no point in scanning the LRU
@@ -976,7 +980,7 @@ buf_LRU_block_free_non_file_page(
 		UT_LIST_ADD_FIRST(buf_pool.free, &block->page);
 		ut_d(block->page.in_free_list = true);
 		buf_pool.try_LRU_scan= true;
-		page_cleaner_free_broadcast();
+		page_cleaner_free_broadcast(PAGE_CLEANER_FREE_BLOCK);
 		pthread_cond_broadcast(&buf_pool.done_free);
 	}
 

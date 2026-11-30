@@ -202,6 +202,20 @@ static struct
     size_t lru_flushed;
     /** pages that buf_flush_LRU() evicted */
     size_t lru_evicted;
+    /** buf_flush_LRU() calls */
+    size_t lru_batches;
+    /** buf_flush_LRU() calls that ended while threads waited for
+    buf_pool.done_free */
+    size_t lru_end_waiting;
+    /** threads that waited for buf_pool.done_free at the end of those
+    calls, summed over the calls */
+    size_t lru_end_waiters;
+    /** buf_flush_LRU() calls that ended with more waiting threads than
+    blocks in buf_pool.free */
+    size_t lru_end_short;
+    /** smallest length of buf_pool.free at the end of a buf_flush_LRU()
+    call; 0 if lru_batches is 0 */
+    size_t lru_end_free_min;
     /** time in os_aio_wait_until_no_pending_writes(), in nanoseconds */
     ulonglong aio_wait_ns;
     /** log_checkpoint() and log_checkpoint_low() calls */
@@ -285,6 +299,12 @@ static struct
     size_t recommendation_scans;
     /** buf_pool.flush_list entries that the scans visited */
     size_t recommendation_scanned;
+    /** entries of recommendation_scanned with a modification LSN
+    (not yet written) */
+    size_t recommendation_scan_dirty;
+    /** LSN range of those entries (largest minus smallest
+    oldest_modification() of each scan), summed over the scans, in bytes */
+    lsn_t recommendation_scan_lsn;
     /** scans that found buf_pool.flush_list_mutex locked */
     size_t recommendation_contended;
     /** time to acquire buf_pool.flush_list_mutex for the scans,
@@ -367,6 +387,14 @@ static struct
   size_t free_sleeps;
   /** page_cleaner_free_broadcasts at the start of the iteration */
   size_t free_broadcasts;
+  /** page_cleaner_free_space_broadcasts at the start of the iteration */
+  size_t free_space_broadcasts;
+  /** page_cleaner_free_lru_broadcasts at the start of the iteration */
+  size_t free_lru_broadcasts;
+  /** page_cleaner_free_self_wakes at the start of the iteration */
+  size_t free_self_wakes;
+  /** page_cleaner_free_self_woken at the start of the iteration */
+  size_t free_self_woken;
   /** page_cleaner_free_timeouts at the start of the iteration */
   size_t free_timeouts;
   /** page_cleaner_dblwr_batches at the start of the iteration */
@@ -679,6 +707,23 @@ static Atomic_relaxed<ulonglong> page_cleaner_free_max_wait_ns;
 /** broadcasts of buf_pool.done_free while at least one thread waited;
 written under buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_broadcasts;
+/** those of page_cleaner_free_broadcasts at the end of
+buf_flush_list_space(); written under buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_space_broadcasts;
+/** those of page_cleaner_free_broadcasts at the end of buf_flush_LRU();
+written under buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_lru_broadcasts;
+/** those of page_cleaner_free_broadcasts for a block that
+buf_LRU_get_free_block() freed for itself and takes in the same hold of
+buf_pool.mutex; written under buf_pool.mutex */
+static Atomic_relaxed<size_t> page_cleaner_free_self_wakes;
+/** page_cleaner_free_waiters at those broadcasts, summed: an upper bound
+of the futile wake-ups, because a waiter that was woken earlier and waits
+for buf_pool.mutex is still counted */
+static Atomic_relaxed<size_t> page_cleaner_free_self_woken;
+/** whether the current thread is in buf_LRU_scan_and_free_block(),
+called by buf_LRU_get_free_block() */
+static thread_local bool page_cleaner_free_self_evict;
 /** waits for buf_pool.done_free that timed out; written under
 buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_timeouts;
@@ -874,11 +919,34 @@ void page_cleaner_free_timeout() noexcept
   page_cleaner_free_timeouts= page_cleaner_free_timeouts + 1;
 }
 
-void page_cleaner_free_broadcast() noexcept
+void page_cleaner_free_broadcast(page_cleaner_free_site site) noexcept
 {
   mysql_mutex_assert_owner(&buf_pool.mutex);
-  if (page_cleaner_free_waiters)
-    page_cleaner_free_broadcasts= page_cleaner_free_broadcasts + 1;
+  const size_t waiters= page_cleaner_free_waiters;
+  if (!waiters)
+    return;
+  page_cleaner_free_broadcasts= page_cleaner_free_broadcasts + 1;
+  switch (site) {
+  case PAGE_CLEANER_FREE_BLOCK:
+    if (page_cleaner_free_self_evict)
+    {
+      page_cleaner_free_self_wakes= page_cleaner_free_self_wakes + 1;
+      page_cleaner_free_self_woken= page_cleaner_free_self_woken + waiters;
+    }
+    break;
+  case PAGE_CLEANER_FREE_SPACE:
+    page_cleaner_free_space_broadcasts=
+      page_cleaner_free_space_broadcasts + 1;
+    break;
+  case PAGE_CLEANER_FREE_LRU:
+    page_cleaner_free_lru_broadcasts= page_cleaner_free_lru_broadcasts + 1;
+    break;
+  }
+}
+
+void page_cleaner_free_self(bool self) noexcept
+{
+  page_cleaner_free_self_evict= self;
 }
 
 void page_cleaner_dblwr_wait(ulonglong start) noexcept
@@ -2749,7 +2817,7 @@ done:
   buf_pool.stat.n_pages_written+= n_flush;
 
   buf_pool.try_LRU_scan= true;
-  page_cleaner_free_broadcast();
+  page_cleaner_free_broadcast(PAGE_CLEANER_FREE_SPACE);
   pthread_cond_broadcast(&buf_pool.done_free);
   mysql_mutex_unlock(&buf_pool.mutex);
 
@@ -2795,7 +2863,7 @@ static ulint buf_flush_LRU(ulint max_n) noexcept
   if (evicted)
   {
     buf_pool.try_LRU_scan= true;
-    page_cleaner_free_broadcast();
+    page_cleaner_free_broadcast(PAGE_CLEANER_FREE_LRU);
     pthread_cond_broadcast(&buf_pool.done_free);
   }
   else if (!pages && !buf_pool.try_LRU_scan)
@@ -2813,6 +2881,19 @@ static ulint buf_flush_LRU(ulint max_n) noexcept
     we fail to do so because all the pages that we scanned are
     buffer-fixed or latched by some thread. */
     buf_pool.LRU_warn();
+
+  /* Instrumentation: whether the batch ended with waiting threads, and
+  with fewer free blocks than waiting threads */
+  auto &it= page_cleaner_stat.it;
+  const size_t free_len= UT_LIST_GET_LEN(buf_pool.free);
+  if (!it.lru_batches++ || free_len < it.lru_end_free_min)
+    it.lru_end_free_min= free_len;
+  if (const size_t waiters= page_cleaner_free_waiters)
+  {
+    it.lru_end_waiting++;
+    it.lru_end_waiters+= waiters;
+    it.lru_end_short+= waiters > free_len;
+  }
 
   return pages;
 }
@@ -3568,11 +3649,22 @@ func_exit:
 	}
 	const ulonglong scan_locked = my_interval_timer();
 
+	/* Instrumentation: the smallest and largest modification LSN that
+	the scan visits, and the visited entries that have one (the values 1
+	and 2 do not denote an LSN) */
+	lsn_t	scan_min = LSN_MAX, scan_max = 0;
+	size_t	scan_dirty = 0;
 	for (buf_page_t* b = UT_LIST_GET_LAST(buf_pool.flush_list);
 	     b != NULL;
 	     b = UT_LIST_GET_PREV(list, b)) {
-		if (b->oldest_modification() > target_lsn) {
+		const lsn_t om = b->oldest_modification();
+		if (om > target_lsn) {
 			break;
+		}
+		if (om > 2) {
+			scan_min = std::min(scan_min, om);
+			scan_max = std::max(scan_max, om);
+			scan_dirty++;
 		}
 		if (++pages_for_lsn >= srv_max_io_capacity) {
 			break;
@@ -3604,6 +3696,10 @@ func_exit:
 	it.recommendation_woken_ns += scan_start - page_cleaner_stat.woken;
 	it.recommendation_scans++;
 	it.recommendation_scanned += pages_for_lsn;
+	it.recommendation_scan_dirty += scan_dirty;
+	if (scan_dirty) {
+		it.recommendation_scan_lsn += scan_max - scan_min;
+	}
 	it.recommendation_contended += contended;
 	it.recommendation_wait_ns += scan_locked - scan_start;
 	it.recommendation_hold_ns += scan_hold;
@@ -3909,6 +4005,10 @@ static void buf_flush_page_cleaner_report() noexcept
   page_cleaner_free_max_wait_ns= 0;
   const size_t free_sleeps= buf_pool.stat.LRU_waits;
   const size_t free_broadcasts= page_cleaner_free_broadcasts;
+  const size_t free_space_broadcasts= page_cleaner_free_space_broadcasts;
+  const size_t free_lru_broadcasts= page_cleaner_free_lru_broadcasts;
+  const size_t free_self_wakes= page_cleaner_free_self_wakes;
+  const size_t free_self_woken= page_cleaner_free_self_woken;
   const size_t free_timeouts= page_cleaner_free_timeouts;
   const size_t free_waiters_max= page_cleaner_free_waiters_max;
   page_cleaner_free_waiters_max= page_cleaner_free_waiters;
@@ -4076,7 +4176,8 @@ static void buf_flush_page_cleaner_report() noexcept
     sql_print_information(
       "InnoDB: page cleaner: n=%zu t=%llu us=%llu path=%s wait=%s wait_us=%llu"
       " flush_list{scanned=%zu clean=%zu latched=%zu written=%zu}"
-      " lru{flushed=%zu evicted=%zu}%s"
+      " lru{flushed=%zu evicted=%zu batches=%zu end_waiting=%zu"
+      " end_waiters=%zu end_short=%zu end_free_min=%zu}%s"
       " io_us{aio=%llu fsync=%llu ckpt=%llu} ckpt=%zu ckpt_redo=" LSN_PF
       " pages{read=%zu written=%zu} undo_truncations=%lu activity=%zu"
       " trx_ids=%llu redo=" LSN_PF
@@ -4089,7 +4190,9 @@ static void buf_flush_page_cleaner_report() noexcept
       s.n, t, (now - s.start) / us, path, wait, s.it.wait_ns / us,
       s.it.flush_list_scanned, s.it.flush_list_clean,
       s.it.flush_list_latched, s.it.flush_list_written,
-      s.it.lru_flushed, s.it.lru_evicted, adaptive,
+      s.it.lru_flushed, s.it.lru_evicted, s.it.lru_batches,
+      s.it.lru_end_waiting, s.it.lru_end_waiters, s.it.lru_end_short,
+      s.it.lru_end_free_min, adaptive,
       s.it.aio_wait_ns / us, s.it.furious_fsync_ns / us,
       s.it.checkpoint_ns / us, s.it.checkpoints, s.it.checkpoint_redo,
       n_read - s.n_pages_read, n_written - s.n_pages_written,
@@ -4215,7 +4318,8 @@ static void buf_flush_page_cleaner_report() noexcept
       " wait_rounds=%zu latch_wait_us=%llu latch_hold_us=%llu"
       " mutex_wait_us=%llu mutex_contended=%zu mutex_hold_us=%llu}"
       " free{slow=%zu slow_us=%llu waits=%zu wait_us=%llu max_wait_us=%llu"
-      " sleeps=%zu broadcasts=%zu timeouts=%zu waiters_max=%zu}"
+      " sleeps=%zu broadcasts=%zu space_broadcasts=%zu lru_broadcasts=%zu"
+      " self_wakes=%zu self_woken=%zu timeouts=%zu waiters_max=%zu}"
       " pool_mutex{locks=%zu contended=%zu wait_us=%llu max_wait_us=%llu}"
       " dblwr{batches=%zu pages=%zu batch_us=%llu fsync_us=%llu waits=%zu"
       " wait_us=%llu} wal{calls=%zu us=%llu max_us=%llu}",
@@ -4242,7 +4346,11 @@ static void buf_flush_page_cleaner_report() noexcept
       free_slow - s.free_slow, (free_slow_ns - s.free_slow_ns) / us,
       free_waits - s.free_waits, (free_wait_ns - s.free_wait_ns) / us,
       free_max_wait_ns / us, free_sleeps - s.free_sleeps,
-      free_broadcasts - s.free_broadcasts, free_timeouts - s.free_timeouts,
+      free_broadcasts - s.free_broadcasts,
+      free_space_broadcasts - s.free_space_broadcasts,
+      free_lru_broadcasts - s.free_lru_broadcasts,
+      free_self_wakes - s.free_self_wakes,
+      free_self_woken - s.free_self_woken, free_timeouts - s.free_timeouts,
       free_waiters_max, s.it.pool_locks, s.it.pool_contended,
       s.it.pool_wait_ns / us, s.it.pool_max_wait_ns / us,
       dblwr_batches - s.dblwr_batches, dblwr_pages - s.dblwr_pages,
@@ -4255,7 +4363,8 @@ static void buf_flush_page_cleaner_report() noexcept
       " wakes{lru=%zu dirty_lwm=%zu activity=%zu max_dirty=%zu ahead=%zu"
       " ignored=%zu} idle{empty=%zu redo=%zu}"
       " af{checks=%zu needed=%zu oldest_lsn=" LSN_PF " age_pct=%.2f}"
-      " recommendation{calls=%zu scans=%zu scanned=%zu contended=%zu"
+      " recommendation{calls=%zu scans=%zu scanned=%zu scan_dirty=%zu"
+      " scan_lsn=" LSN_PF " contended=%zu"
       " wait_ns=%llu hold_ns=%llu max_hold_ns=%llu moved=%zu"
       " moved_wait_ns=%llu warm=%zu warm_wait_ns=%llu migrated=%zu"
       " migrated_wait_ns=%llu woken_ns=%llu}",
@@ -4271,7 +4380,8 @@ static void buf_flush_page_cleaner_report() noexcept
       s.it.idle_empty, s.it.idle_redo, s.it.af_checks, s.it.af_needed,
       s.it.oldest_lsn, af_age,
       s.it.recommendation_calls, s.it.recommendation_scans,
-      s.it.recommendation_scanned, s.it.recommendation_contended,
+      s.it.recommendation_scanned, s.it.recommendation_scan_dirty,
+      s.it.recommendation_scan_lsn, s.it.recommendation_contended,
       s.it.recommendation_wait_ns, s.it.recommendation_hold_ns,
       s.it.recommendation_max_hold_ns, s.it.recommendation_moved,
       s.it.recommendation_moved_wait_ns, s.it.recommendation_warm,
@@ -4305,6 +4415,10 @@ static void buf_flush_page_cleaner_report() noexcept
   s.free_wait_ns= free_wait_ns;
   s.free_sleeps= free_sleeps;
   s.free_broadcasts= free_broadcasts;
+  s.free_space_broadcasts= free_space_broadcasts;
+  s.free_lru_broadcasts= free_lru_broadcasts;
+  s.free_self_wakes= free_self_wakes;
+  s.free_self_woken= free_self_woken;
   s.free_timeouts= free_timeouts;
   s.dblwr_batches= dblwr_batches;
   s.dblwr_pages= dblwr_pages;

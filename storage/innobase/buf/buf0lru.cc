@@ -118,6 +118,10 @@ static bool buf_LRU_block_remove_hashed(buf_page_t *bpage, const page_id_t id,
 @return true if found and freed */
 static bool buf_LRU_scan_and_free_block(ulint limit= ULINT_UNDEFINED);
 
+/** Whether buf_LRU_get_free_block() of the current thread is in
+buf_LRU_scan_and_free_block(), and will take the block that it frees */
+static thread_local bool buf_LRU_free_for_self;
+
 /** Free a block to buf_pool */
 static void buf_LRU_block_free_hashed_page(buf_block_t *block)
 {
@@ -411,10 +415,10 @@ got_block:
     LRU list and try to free a block there.  If we are doing for the
     first time we'll scan only tail of the LRU list otherwise we scan
     the whole LRU list. */
-    page_cleaner_free_self(true);
+    buf_LRU_free_for_self= true;
     const bool freed=
       buf_LRU_scan_and_free_block(waited ? ULINT_UNDEFINED : 100);
-    page_cleaner_free_self(false);
+    buf_LRU_free_for_self= false;
     if (freed)
       goto retry;
 
@@ -980,8 +984,22 @@ buf_LRU_block_free_non_file_page(
 		UT_LIST_ADD_FIRST(buf_pool.free, &block->page);
 		ut_d(block->page.in_free_list = true);
 		buf_pool.try_LRU_scan= true;
-		page_cleaner_free_broadcast(PAGE_CLEANER_FREE_BLOCK);
-		pthread_cond_broadcast(&buf_pool.done_free);
+		/* One block satisfies one waiter in
+		buf_LRU_get_free_block(). A broadcast would make every
+		waiter compete for buf_pool.mutex, which the caller holds;
+		in buf_flush_LRU() that delays buf_flush_page_cleaner().
+		A thread that frees a block for itself in
+		buf_LRU_get_free_block() takes it in the same hold of
+		buf_pool.mutex, so a signal would wake a waiter for
+		nothing. Waiters that a signal misses are woken by the
+		broadcast at the end of buf_flush_LRU() or by the timeout
+		in buf_LRU_get_free_block(). */
+		if (UNIV_LIKELY(!buf_LRU_free_for_self)) {
+			page_cleaner_free_broadcast(PAGE_CLEANER_FREE_BLOCK);
+			pthread_cond_signal(&buf_pool.done_free);
+		} else {
+			page_cleaner_free_broadcast(PAGE_CLEANER_FREE_SELF);
+		}
 	}
 
 	block->page.set_os_unused();

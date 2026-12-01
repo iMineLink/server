@@ -227,26 +227,25 @@ void page_cleaner_free_wait_start() noexcept;
 /** Instrumentation: a wait for buf_pool.done_free timed out.
 Called under buf_pool.mutex. */
 void page_cleaner_free_timeout() noexcept;
-/** Instrumentation: callers that broadcast buf_pool.done_free */
+/** Instrumentation: callers that signal or broadcast buf_pool.done_free */
 enum page_cleaner_free_site
 {
   /** buf_LRU_block_free_non_file_page(): a block was added to
-  buf_pool.free */
+  buf_pool.free, and one waiter is signalled */
   PAGE_CLEANER_FREE_BLOCK,
+  /** buf_LRU_block_free_non_file_page(): a block was added to
+  buf_pool.free by buf_LRU_get_free_block(), which takes it; no signal */
+  PAGE_CLEANER_FREE_SELF,
   /** the end of buf_flush_list_space() */
   PAGE_CLEANER_FREE_SPACE,
   /** the end of buf_flush_LRU() */
   PAGE_CLEANER_FREE_LRU
 };
-/** Instrumentation: the caller will broadcast buf_pool.done_free.
+/** Instrumentation: the caller will signal or broadcast
+buf_pool.done_free, or skip the signal (PAGE_CLEANER_FREE_SELF).
 Called under buf_pool.mutex.
 @param site  the caller */
 void page_cleaner_free_broadcast(page_cleaner_free_site site) noexcept;
-/** Instrumentation: buf_LRU_get_free_block() of the current thread starts
-or ends buf_LRU_scan_and_free_block(), which frees a block that the thread
-takes in the same hold of buf_pool.mutex.
-@param self  true at the start, false at the end */
-void page_cleaner_free_self(bool self) noexcept;
 /** Instrumentation: buf_dblwr_t::flush_buffered_writes() waited for the
 previous batch. Called under buf_dblwr.mutex.
 @param start  my_interval_timer() before the wait */

@@ -709,8 +709,8 @@ static Atomic_relaxed<size_t> page_cleaner_free_waits;
 static Atomic_relaxed<ulonglong> page_cleaner_free_wait_ns;
 /** longest of those waits since the page cleaner reset it */
 static Atomic_relaxed<ulonglong> page_cleaner_free_max_wait_ns;
-/** broadcasts of buf_pool.done_free while at least one thread waited;
-written under buf_pool.mutex */
+/** signals and broadcasts of buf_pool.done_free while at least one
+thread waited; written under buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_broadcasts;
 /** those of page_cleaner_free_broadcasts at the end of
 buf_flush_list_space(); written under buf_pool.mutex */
@@ -718,17 +718,14 @@ static Atomic_relaxed<size_t> page_cleaner_free_space_broadcasts;
 /** those of page_cleaner_free_broadcasts at the end of buf_flush_LRU();
 written under buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_lru_broadcasts;
-/** those of page_cleaner_free_broadcasts for a block that
-buf_LRU_get_free_block() freed for itself and takes in the same hold of
-buf_pool.mutex; written under buf_pool.mutex */
+/** signals that buf_LRU_block_free_non_file_page() skipped while at
+least one thread waited, because buf_LRU_get_free_block() freed the
+block for itself; not in page_cleaner_free_broadcasts; written under
+buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_self_wakes;
-/** page_cleaner_free_waiters at those broadcasts, summed: an upper bound
-of the futile wake-ups, because a waiter that was woken earlier and waits
-for buf_pool.mutex is still counted */
+/** the futile wake-ups that those signals would have caused (one per
+signal); written under buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_self_woken;
-/** whether the current thread is in buf_LRU_scan_and_free_block(),
-called by buf_LRU_get_free_block() */
-static thread_local bool page_cleaner_free_self_evict;
 /** waits for buf_pool.done_free that timed out; written under
 buf_pool.mutex */
 static Atomic_relaxed<size_t> page_cleaner_free_timeouts;
@@ -927,17 +924,18 @@ void page_cleaner_free_timeout() noexcept
 void page_cleaner_free_broadcast(page_cleaner_free_site site) noexcept
 {
   mysql_mutex_assert_owner(&buf_pool.mutex);
-  const size_t waiters= page_cleaner_free_waiters;
-  if (!waiters)
+  if (!page_cleaner_free_waiters)
     return;
+  if (site == PAGE_CLEANER_FREE_SELF)
+  {
+    page_cleaner_free_self_wakes= page_cleaner_free_self_wakes + 1;
+    page_cleaner_free_self_woken= page_cleaner_free_self_woken + 1;
+    return;
+  }
   page_cleaner_free_broadcasts= page_cleaner_free_broadcasts + 1;
   switch (site) {
   case PAGE_CLEANER_FREE_BLOCK:
-    if (page_cleaner_free_self_evict)
-    {
-      page_cleaner_free_self_wakes= page_cleaner_free_self_wakes + 1;
-      page_cleaner_free_self_woken= page_cleaner_free_self_woken + waiters;
-    }
+  case PAGE_CLEANER_FREE_SELF:
     break;
   case PAGE_CLEANER_FREE_SPACE:
     page_cleaner_free_space_broadcasts=
@@ -947,11 +945,6 @@ void page_cleaner_free_broadcast(page_cleaner_free_site site) noexcept
     page_cleaner_free_lru_broadcasts= page_cleaner_free_lru_broadcasts + 1;
     break;
   }
-}
-
-void page_cleaner_free_self(bool self) noexcept
-{
-  page_cleaner_free_self_evict= self;
 }
 
 void page_cleaner_dblwr_wait(ulonglong start) noexcept

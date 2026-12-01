@@ -191,6 +191,8 @@ static struct
     size_t adaptive;
     /** pages that page_cleaner_flush_pages_recommendation() requested */
     size_t adaptive_requested;
+    /** adaptive flushing passes that ended early for LRU eviction */
+    size_t adaptive_ended;
     /** page_cleaner_flush_pages_recommendation() calls that used
     total_ratio=1, because innodb_max_dirty_pages_pct_lwm was 0 or not
     reached, or innodb_max_dirty_pages_pct was 0 */
@@ -2501,8 +2503,10 @@ static void buf_do_LRU_batch(ulint max, flush_counters_t *n) noexcept
 The calling thread is not allowed to own any latches on pages!
 @param max_n    maximum mumber of blocks to flush
 @param lsn      once an oldest_modification>=lsn is found, terminate the batch
+@param evict    whether to terminate the batch on need_LRU_eviction()
 @return number of blocks for which the write request was queued */
-static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
+static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn, bool evict)
+  noexcept
 {
   ulint count= 0;
   ulint scanned= 0;
@@ -2529,6 +2533,22 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
     if (oldest_modification >= lsn)
       break;
     ut_ad(bpage->in_file());
+
+    /* An adaptive batch writes up to innodb_io_capacity_max pages,
+    which can take longer than it takes the buffer pool to use up
+    the free blocks that buf_flush_LRU() left. The page cleaner is
+    the only thread that refills buf_pool.free in batches, so let it
+    return to the LRU eviction. Write at least innodb_lru_scan_depth
+    pages first: need_LRU_eviction() can already hold at the start,
+    and the adaptive flushing would make no progress. We hold
+    buf_pool.mutex, which protects the lengths of buf_pool.free and
+    buf_pool.LRU. */
+    if (evict && count >= buf_pool.LRU_scan_depth &&
+        buf_pool.need_LRU_eviction())
+    {
+      page_cleaner_stat.it.adaptive_ended++;
+      break;
+    }
 
     /* Unlike the LRU sweeps, this visits blocks in the order of
     oldest_modification. Moving a hot block that is not old would not
@@ -2665,10 +2685,12 @@ The caller must invoke buf_dblwr.flush_buffered_writes()
 after releasing buf_pool.mutex.
 @param max_n    wished maximum mumber of blocks flushed
 @param lsn      buf_pool.get_oldest_modification(LSN_MAX) target
+@param evict    whether to end the batch on need_LRU_eviction()
 @return the number of processed pages
 @retval 0 if a buf_pool.flush_list batch is already running */
 static ulint buf_flush_list_holding_mutex(ulint max_n= ULINT_UNDEFINED,
-                                          lsn_t lsn= LSN_MAX) noexcept
+                                          lsn_t lsn= LSN_MAX,
+                                          bool evict= false) noexcept
 {
   ut_ad(lsn);
   mysql_mutex_assert_owner(&buf_pool.mutex);
@@ -2686,7 +2708,7 @@ nothing_to_do:
     goto nothing_to_do;
   }
   buf_pool.flush_list_set_active();
-  const ulint n_flushed= buf_do_flush_list_batch(max_n, lsn);
+  const ulint n_flushed= buf_do_flush_list_batch(max_n, lsn, evict);
   if (n_flushed)
     buf_pool.stat.n_pages_written+= n_flushed;
   buf_pool.flush_list_set_inactive();
@@ -4154,10 +4176,11 @@ static void buf_flush_page_cleaner_report() noexcept
       snprintf(adaptive, sizeof adaptive,
                " adaptive{req=%zu pct_lsn=%zu pct_total=%zu avg_rate=%zu"
                " by_age=%zu lsn_rate=" LSN_PF " ratio_fixed=%zu"
-               " avg_updates=%zu}",
+               " avg_updates=%zu ended=%zu}",
                s.it.adaptive_requested, s.pct_for_lsn, s.pct_total,
                s.avg_page_rate, s.pages_for_lsn, lsn_avg_rate,
-               s.it.adaptive_ratio_fixed, s.it.adaptive_avg_updates);
+               s.it.adaptive_ratio_fixed, s.it.adaptive_avg_updates,
+               s.it.adaptive_ended);
     else
       adaptive[0]= '\0';
 
@@ -4768,7 +4791,7 @@ static void buf_flush_page_cleaner() noexcept
     {
       const ulint tm= ut_time_ms();
       page_cleaner_pool_lock();
-      last_pages= n_flushed= buf_flush_list_holding_mutex(n);
+      last_pages= n_flushed= buf_flush_list_holding_mutex(n, LSN_MAX, true);
       page_cleaner.flush_time+= ut_time_ms() - tm;
       MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_ADAPTIVE_TOTAL_PAGE,
                                    MONITOR_FLUSH_ADAPTIVE_COUNT,

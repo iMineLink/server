@@ -193,6 +193,9 @@ static struct
     size_t adaptive_requested;
     /** adaptive flushing passes that ended early for LRU eviction */
     size_t adaptive_ended;
+    /** iterations without an adaptive flushing pass, because the
+    passes of the current second had used up the recommendation */
+    size_t adaptive_deferred;
     /** page_cleaner_flush_pages_recommendation() calls that used
     total_ratio=1, because innodb_max_dirty_pages_pct_lwm was 0 or not
     reached, or innodb_max_dirty_pages_pct was 0 */
@@ -4172,15 +4175,15 @@ static void buf_flush_page_cleaner_report() noexcept
                (holder_hold_ns[i] - s.holder_hold_ns[i]) / us);
     const lsn_t async_target= buf_flush_async_lsn.load();
     const lsn_t sync_target= buf_flush_sync_lsn;
-    if (s.it.adaptive)
+    if (s.it.adaptive || s.it.adaptive_deferred)
       snprintf(adaptive, sizeof adaptive,
                " adaptive{req=%zu pct_lsn=%zu pct_total=%zu avg_rate=%zu"
                " by_age=%zu lsn_rate=" LSN_PF " ratio_fixed=%zu"
-               " avg_updates=%zu ended=%zu}",
+               " avg_updates=%zu ended=%zu deferred=%zu}",
                s.it.adaptive_requested, s.pct_for_lsn, s.pct_total,
                s.avg_page_rate, s.pages_for_lsn, lsn_avg_rate,
                s.it.adaptive_ratio_fixed, s.it.adaptive_avg_updates,
-               s.it.adaptive_ended);
+               s.it.adaptive_ended, s.it.adaptive_deferred);
     else
       adaptive[0]= '\0';
 
@@ -4508,6 +4511,50 @@ static void buf_flush_page_cleaner_report() noexcept
   }
 }
 
+/** Adaptive flushing budget of buf_flush_page_cleaner() */
+struct page_cleaner_budget
+{
+  /** start of the current second, from my_interval_timer() */
+  ulonglong start;
+  /** pages that the adaptive passes may still write in this second */
+  ulint pages;
+};
+
+/** Determine the size of an adaptive flushing pass.
+page_cleaner_flush_pages_recommendation() returns pages per second, but
+wake-ups for LRU eviction can end the 1-second wait of
+buf_flush_page_cleaner() early. Invoke it at most once per second, and
+let the passes of that second share its result.
+@param budget        adaptive flushing budget
+@param last_pages    pages written since the previous recommendation;
+                     reset when a new second starts
+@param oldest_lsn    buf_pool.get_oldest_modification(0)
+@param pct_lwm       innodb_max_dirty_pages_pct_lwm, or 0 to ignore it
+@param dirty_blocks  UT_LIST_GET_LEN(buf_pool.flush_list)
+@param dirty_pct     100*flush_list.count / (LRU.count + free.count)
+@return the pages that remain for this second */
+static ulint page_cleaner_adaptive_pages(page_cleaner_budget &budget,
+                                         ulint &last_pages,
+                                         lsn_t oldest_lsn, double pct_lwm,
+                                         ulint dirty_blocks,
+                                         double dirty_pct) noexcept
+{
+  const ulonglong now= my_interval_timer();
+  if (now - budget.start >= 1000000000)
+  {
+    budget.start= now;
+    budget.pages= page_cleaner_flush_pages_recommendation(last_pages,
+                                                          oldest_lsn,
+                                                          pct_lwm,
+                                                          dirty_blocks,
+                                                          dirty_pct);
+    last_pages= 0;
+  }
+  else if (!budget.pages)
+    page_cleaner_stat.it.adaptive_deferred++;
+  return budget.pages;
+}
+
 #if defined __aarch64__&&defined __GNUC__&&__GNUC__==4&&!defined __clang__
 /* Avoid GCC 4.8.5 internal compiler error "could not split insn". */
 __attribute__((optimize(0)))
@@ -4525,6 +4572,7 @@ static void buf_flush_page_cleaner() noexcept
   ut_ad(buf_page_cleaner_is_active);
 
   ulint last_pages= 0;
+  page_cleaner_budget budget{0, 0};
   timespec abstime;
   set_timespec(abstime, 1);
 
@@ -4783,15 +4831,15 @@ static void buf_flush_page_cleaner() noexcept
       else
         page_cleaner_stat.it.async++;
     }
-    else if ((n= page_cleaner_flush_pages_recommendation(last_pages,
-                                                         oldest_lsn,
-                                                         pct_lwm,
-                                                         dirty_blocks,
-                                                         dirty_pct)) != 0)
+    else if ((n= page_cleaner_adaptive_pages(budget, last_pages, oldest_lsn,
+                                             pct_lwm, dirty_blocks,
+                                             dirty_pct)) != 0)
     {
       const ulint tm= ut_time_ms();
       page_cleaner_pool_lock();
-      last_pages= n_flushed= buf_flush_list_holding_mutex(n, LSN_MAX, true);
+      n_flushed= buf_flush_list_holding_mutex(n, LSN_MAX, true);
+      budget.pages-= std::min(n_flushed, budget.pages);
+      last_pages+= n_flushed;
       page_cleaner.flush_time+= ut_time_ms() - tm;
       MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_ADAPTIVE_TOTAL_PAGE,
                                    MONITOR_FLUSH_ADAPTIVE_COUNT,

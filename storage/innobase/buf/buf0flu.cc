@@ -181,10 +181,18 @@ static struct
     /** time in fil_flush_file_spaces() of
     buf_flush_sync_for_checkpoint(), in nanoseconds */
     ulonglong furious_fsync_ns;
-    /** urgent LRU passes (need_LRU_eviction() without an async target) */
+    /** urgent LRU passes (need_LRU_eviction()) */
     size_t lru_urgent;
     /** flush_list passes towards buf_flush_async_lsn */
     size_t async;
+    /** pages that the passes towards buf_flush_async_lsn wrote */
+    size_t async_written;
+    /** passes towards buf_flush_async_lsn that ended early for LRU
+    eviction */
+    size_t async_ended;
+    /** iterations without a pass towards buf_flush_async_lsn, because
+    the passes of the current second had used up the async budget */
+    size_t async_deferred;
     /** flush_list passes of innodb_io_capacity pages (idle flushing) */
     size_t idle;
     /** adaptive flushing passes */
@@ -435,6 +443,13 @@ static struct
   size_t avg_page_rate;
   /** last MONITOR_FLUSH_N_TO_FLUSH_BY_AGE value */
   size_t pages_for_lsn;
+  /** last budget of the passes towards buf_flush_async_lsn, in pages
+  per second */
+  size_t async_budget;
+  /** position of the checkpoint age between
+  log_sys.max_modified_age_async (0) and log_sys.max_checkpoint_age (1)
+  at the last async budget */
+  double async_x;
   /** log_sys.get_lsn_approx() at the start of the iteration */
   lsn_t lsn;
   /** buf_pool.stat.n_pages_read at the start of the iteration */
@@ -2500,6 +2515,7 @@ The calling thread is not allowed to own any latches on pages!
 @param max_n    maximum mumber of blocks to flush
 @param lsn      once an oldest_modification>=lsn is found, terminate the batch
 @param evict    whether to terminate the batch on need_LRU_eviction()
+                (adaptive flushing with lsn=LSN_MAX, or async flushing)
 @return number of blocks for which the write request was queued */
 static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn, bool evict)
   noexcept
@@ -2530,19 +2546,21 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn, bool evict)
       break;
     ut_ad(bpage->in_file());
 
-    /* An adaptive batch writes up to innodb_io_capacity_max pages,
-    which can take longer than it takes the buffer pool to use up
-    the free blocks that buf_flush_LRU() left. The page cleaner is
+    /* An adaptive or async batch writes up to innodb_io_capacity_max
+    pages, which can take longer than it takes the buffer pool to use
+    up the free blocks that buf_flush_LRU() left. The page cleaner is
     the only thread that refills buf_pool.free in batches, so let it
     return to the LRU eviction. Write at least innodb_lru_scan_depth
     pages first: need_LRU_eviction() can already hold at the start,
-    and the adaptive flushing would make no progress. We hold
-    buf_pool.mutex, which protects the lengths of buf_pool.free and
-    buf_pool.LRU. */
+    and the flushing would make no progress. We hold buf_pool.mutex,
+    which protects the lengths of buf_pool.free and buf_pool.LRU. */
     if (evict && count >= buf_pool.LRU_scan_depth &&
         buf_pool.need_LRU_eviction())
     {
-      page_cleaner_stat.it.adaptive_ended++;
+      if (lsn == LSN_MAX)
+        page_cleaner_stat.it.adaptive_ended++;
+      else
+        page_cleaner_stat.it.async_ended++;
       break;
     }
 
@@ -4232,7 +4250,8 @@ static void buf_flush_page_cleaner_report() noexcept
       "InnoDB: page cleaner cpu: n=%zu t=%llu"
       " rusage{utime_us=%llu stime_us=%llu nvcsw=%llu nivcsw=%llu}"
       " thread_rusage{utime_us=%llu stime_us=%llu nvcsw=%llu nivcsw=%llu}"
-      " master{active_loops=%zu idle_loops=%zu}",
+      " master{active_loops=%zu idle_loops=%zu}"
+      " async{budget=%zu x=%.3f written=%zu ended=%zu deferred=%zu}",
       s.n, t,
       utime_us - s.utime_us, stime_us - s.stime_us,
       nvcsw - s.nvcsw, nivcsw - s.nivcsw,
@@ -4240,7 +4259,9 @@ static void buf_flush_page_cleaner_report() noexcept
       thread_stime_us - s.thread_stime_us,
       thread_nvcsw - s.thread_nvcsw, thread_nivcsw - s.thread_nivcsw,
       master_active_loops - s.master_active_loops,
-      master_idle_loops - s.master_idle_loops);
+      master_idle_loops - s.master_idle_loops,
+      s.async_budget, s.async_x, s.it.async_written, s.it.async_ended,
+      s.it.async_deferred);
     sql_print_information(
       "InnoDB: page cleaner locks: n=%zu t=%llu"
       " flush_list_mutex{locks=%zu wait_us=%llu max_wait_us=%llu"
@@ -4504,14 +4525,53 @@ static void buf_flush_page_cleaner_report() noexcept
   }
 }
 
-/** Adaptive flushing budget of buf_flush_page_cleaner() */
+/** Flushing budget of buf_flush_page_cleaner(): pages per second for
+the adaptive passes, or for the passes towards buf_flush_async_lsn */
 struct page_cleaner_budget
 {
   /** start of the current second, from my_interval_timer() */
   ulonglong start;
-  /** pages that the adaptive passes may still write in this second */
+  /** pages that the passes may still write in this second */
   ulint pages;
+  /** whether pages is the async budget */
+  bool async;
+
+  /** @return whether a new budget must be determined
+  @param now    my_interval_timer()
+  @param is_async whether the async budget is needed */
+  bool expired(ulonglong now, bool is_async) const noexcept
+  { return now - start >= 1000000000 || async != is_async; }
 };
+
+/** Determine the budget of the passes towards buf_flush_async_lsn.
+At the async limit (log_sys.max_modified_age_async) the budget is
+innodb_io_capacity_max pages per second. Towards log_sys.max_checkpoint_age
+it grows as 1/(1-x)^2, where x is the position of the checkpoint age
+between the two limits, so that the async flushing becomes unlimited
+before buf_flush_ahead() requests furious flushing, without a switch.
+With innodb_flush_sync=OFF the budget stays at innodb_io_capacity_max.
+@return pages per second */
+static ulint page_cleaner_async_pages() noexcept
+{
+  double x= 0.0;
+  if (srv_flush_sync)
+  {
+    const lsn_t lsn= log_sys.get_lsn_approx();
+    const lsn_t checkpoint= log_sys.last_checkpoint_lsn;
+    const lsn_t async_age= log_sys.max_modified_age_async;
+    const lsn_t max_age= log_sys.max_checkpoint_age;
+    if (max_age > async_age && lsn > checkpoint + async_age)
+      /* At most 0.99: 10000 times innodb_io_capacity_max is more than
+      the page cleaner can write, and the budget stays finite. */
+      x= std::min(double(lsn - checkpoint - async_age) /
+                  double(max_age - async_age), 0.99);
+  }
+  page_cleaner_stat.async_x= x;
+  const ulint pages=
+    ulint(double(srv_max_io_capacity) / ((1.0 - x) * (1.0 - x)));
+  page_cleaner_stat.async_budget= pages;
+  return pages;
+}
 
 /** Determine the size of an adaptive flushing pass.
 page_cleaner_flush_pages_recommendation() returns pages per second, but
@@ -4533,9 +4593,10 @@ static ulint page_cleaner_adaptive_pages(page_cleaner_budget &budget,
                                          double dirty_pct) noexcept
 {
   const ulonglong now= my_interval_timer();
-  if (now - budget.start >= 1000000000)
+  if (budget.expired(now, false))
   {
     budget.start= now;
+    budget.async= false;
     budget.pages= page_cleaner_flush_pages_recommendation(last_pages,
                                                           oldest_lsn,
                                                           pct_lwm,
@@ -4546,6 +4607,47 @@ static ulint page_cleaner_adaptive_pages(page_cleaner_budget &budget,
   else if (!budget.pages)
     page_cleaner_stat.it.adaptive_deferred++;
   return budget.pages;
+}
+
+/** Write a slice of the buf_pool.flush_list towards an async target,
+within the async budget of the current second. The slice ends early on
+need_LRU_eviction(), so that the LRU eviction keeps its priority.
+The caller must hold buf_pool.n_flush_inc() and no buf_pool.mutex, and
+must invoke buf_dblwr.flush_buffered_writes() afterwards.
+@param budget  flushing budget
+@param lsn     buf_flush_async_lsn, or buf_flush_sync_lsn with
+               innodb_flush_sync=OFF */
+static ATTRIBUTE_NOINLINE
+void page_cleaner_async_flush(page_cleaner_budget &budget, lsn_t lsn)
+  noexcept
+{
+  const ulonglong now= my_interval_timer();
+  if (budget.expired(now, true))
+  {
+    budget.start= now;
+    budget.async= true;
+    budget.pages= page_cleaner_async_pages();
+  }
+  if (!budget.pages)
+  {
+    page_cleaner_stat.it.async_deferred++;
+    return;
+  }
+  page_cleaner_pool_lock();
+  const ulint n=
+    buf_flush_list_holding_mutex(std::min<ulint>(budget.pages,
+                                                 srv_max_io_capacity),
+                                 lsn, true);
+  mysql_mutex_unlock(&buf_pool.mutex);
+  /* If nothing was written (another thread is running a flush_list
+  batch, or all pages are latched), give up the rest of the second, so
+  that buf_flush_page_cleaner() waits instead of retrying at once. */
+  budget.pages= n ? budget.pages - std::min(n, budget.pages) : 0;
+  MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_BACKGROUND_TOTAL_PAGE,
+                               MONITOR_FLUSH_BACKGROUND_COUNT,
+                               MONITOR_FLUSH_BACKGROUND_PAGES, n);
+  page_cleaner_stat.it.async++;
+  page_cleaner_stat.it.async_written+= n;
 }
 
 #if defined __aarch64__&&defined __GNUC__&&__GNUC__==4&&!defined __clang__
@@ -4565,7 +4667,7 @@ static void buf_flush_page_cleaner() noexcept
   ut_ad(buf_page_cleaner_is_active);
 
   ulint last_pages= 0;
-  page_cleaner_budget budget{0, 0};
+  page_cleaner_budget budget{0, 0, false};
   timespec abstime;
   set_timespec(abstime, 1);
 
@@ -4602,9 +4704,19 @@ static void buf_flush_page_cleaner() noexcept
         break;
 
       const ulonglong wait_start= my_interval_timer();
-      if (buf_pool.page_cleaner_idle() &&
-          (!UT_LIST_GET_LEN(buf_pool.flush_list) ||
-           srv_max_dirty_pages_pct_lwm == 0.0))
+      /* lsn_limit!=0 here only with innodb_flush_sync=OFF */
+      const lsn_t async_lsn= std::max<lsn_t>(lsn_limit, buf_flush_async_lsn);
+      const lsn_t oldest= async_lsn
+        ? buf_pool.get_oldest_modification(0) : 0;
+      const bool async= oldest && oldest < async_lsn;
+      if (UNIV_UNLIKELY(async) &&
+          (budget.pages || budget.expired(wait_start, true)))
+        /* The async budget of this second has pages left. Nothing
+        signals a page cleaner that is not idle for an async target. */
+        page_cleaner_stat.it.waits_skipped++;
+      else if (buf_pool.page_cleaner_idle() &&
+               (!UT_LIST_GET_LEN(buf_pool.flush_list) ||
+                srv_max_dirty_pages_pct_lwm == 0.0))
       {
         buf_pool.LRU_warned_clear();
         /* We are idle; wait for buf_pool.page_cleaner_wakeup() */
@@ -4612,12 +4724,19 @@ static void buf_flush_page_cleaner() noexcept
                      &buf_pool.flush_list_mutex.m_mutex);
         page_cleaner_stat.it.waits_idle++;
       }
-      else if (my_cond_timedwait(&buf_pool.do_flush_list,
-                                 &buf_pool.flush_list_mutex.m_mutex,
-                                 &abstime))
-        page_cleaner_stat.it.waits_timeout++;
       else
-        page_cleaner_stat.it.waits_signalled++;
+      {
+        if (UNIV_UNLIKELY(async))
+          /* Wait until the async budget is renewed, or for a signal. */
+          set_timespec_nsec(abstime,
+                            budget.start + 1000000000 - wait_start);
+        if (my_cond_timedwait(&buf_pool.do_flush_list,
+                              &buf_pool.flush_list_mutex.m_mutex,
+                              &abstime))
+          page_cleaner_stat.it.waits_timeout++;
+        else
+          page_cleaner_stat.it.waits_signalled++;
+      }
       page_cleaner_stat.it.wait_ns+= my_interval_timer() - wait_start;
     }
     else
@@ -4702,21 +4821,22 @@ static void buf_flush_page_cleaner() noexcept
     double pct_lwm= 0.0;
     ulint n_flushed= 0, n;
 
-    if (UNIV_UNLIKELY(soft_lsn_limit != 0))
+    if (UNIV_UNLIKELY(soft_lsn_limit != 0) && oldest_lsn >= soft_lsn_limit)
     {
-      if (oldest_lsn >= soft_lsn_limit)
-      {
-        buf_flush_async_lsn.try_clear(soft_lsn_limit);
-        soft_lsn_limit= 0;
-      }
+      buf_flush_async_lsn.try_clear(soft_lsn_limit);
+      soft_lsn_limit= 0;
     }
-    else if (buf_pool.need_LRU_eviction())
+
+    if (buf_pool.need_LRU_eviction())
     {
+      /* The LRU eviction has priority over the async flushing, as the
+      checkpoint has in furious flushing: threads in
+      buf_LRU_get_free_block() cannot proceed without a free block.
+      The async slice follows in the same iteration. */
       page_cleaner_stat.it.lru_urgent++;
       buf_pool.page_cleaner_set_idle(false);
       buf_pool.n_flush_inc();
       mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-      n= srv_max_io_capacity;
       /* We must urgently perform some LRU eviction. Page writes are
       only triggered by this thread, whether it is for checkpoint or
       LRU eviction. First, wait for any pending writes to complete. */
@@ -4725,11 +4845,14 @@ static void buf_flush_page_cleaner() noexcept
         os_aio_wait_until_no_pending_writes(false);
         page_cleaner_stat.it.aio_wait_ns+= my_interval_timer() - start;
       }
+      n= srv_max_io_capacity;
       page_cleaner_pool_lock();
     LRU_flush:
       n= buf_flush_LRU(n);
       mysql_mutex_unlock(&buf_pool.mutex);
       last_pages+= n;
+      if (UNIV_UNLIKELY(soft_lsn_limit != 0))
+        page_cleaner_async_flush(budget, soft_lsn_limit);
     check_oldest_and_set_idle:
       mysql_mutex_lock(&buf_pool.flush_list_mutex);
       buf_pool.n_flush_dec();
@@ -4740,7 +4863,8 @@ static void buf_flush_page_cleaner() noexcept
       buf_pool.page_cleaner_set_idle(false);
       goto set_almost_idle;
     }
-    else if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
+    else if (!soft_lsn_limit &&
+             UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
       break;
 
     const ulint dirty_blocks= UT_LIST_GET_LEN(buf_pool.flush_list);
@@ -4803,26 +4927,22 @@ static void buf_flush_page_cleaner() noexcept
 
     if (UNIV_UNLIKELY(soft_lsn_limit != 0))
     {
-      n= srv_max_io_capacity;
-      goto background_flush;
+      page_cleaner_async_flush(budget, soft_lsn_limit);
+      goto check_oldest_and_set_idle;
     }
 
     if (!srv_adaptive_flushing)
     {
     idle_flush:
-      n= srv_io_capacity;
-      soft_lsn_limit= LSN_MAX;
-    background_flush:
+      /* An async target waits for the next iteration. */
+      soft_lsn_limit= 0;
       page_cleaner_pool_lock();
-      n_flushed= buf_flush_list_holding_mutex(n, soft_lsn_limit);
+      n_flushed= buf_flush_list_holding_mutex(srv_io_capacity);
       MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_BACKGROUND_TOTAL_PAGE,
                                    MONITOR_FLUSH_BACKGROUND_COUNT,
                                    MONITOR_FLUSH_BACKGROUND_PAGES,
                                    n_flushed);
-      if (soft_lsn_limit == LSN_MAX)
-        page_cleaner_stat.it.idle++;
-      else
-        page_cleaner_stat.it.async++;
+      page_cleaner_stat.it.idle++;
     }
     else if ((n= page_cleaner_adaptive_pages(budget, last_pages, oldest_lsn,
                                              pct_lwm, dirty_blocks,
